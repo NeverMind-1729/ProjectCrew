@@ -233,3 +233,150 @@ export function formatOverlapDuration(ms) {
   const days = Math.floor(hrs / 24);
   return `${days} ${days === 1 ? 'day' : 'days'} together`;
 }
+
+/**
+ * Users stay labeled as "Newcomer" with hidden public ratings until they have
+ * received teammate ratings from at least 3 distinct projects.
+ * Internally, the server still uses their self-assessed rating as their real rating.
+ */
+export const MIN_RATED_PROJECTS_FOR_PUBLIC_RATING = 3;
+
+export function getRatedProjectsCount(profile) {
+  if (!profile) return 0;
+  if (profile.ratedProjectsCount !== undefined && profile.ratedProjectsCount !== null) {
+    const n = Number(profile.ratedProjectsCount);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+  }
+  const fallback = Number(profile.completedProjects || 0);
+  return Number.isFinite(fallback) && fallback >= 0 ? Math.floor(fallback) : 0;
+}
+
+export function isRatingPublic(profile) {
+  if (!profile) return false;
+  if (typeof profile.ratingVisible === 'boolean') return profile.ratingVisible;
+  if (typeof profile.isNewcomer === 'boolean') return !profile.isNewcomer;
+  return getRatedProjectsCount(profile) >= MIN_RATED_PROJECTS_FOR_PUBLIC_RATING;
+}
+
+export function isNewcomerProfile(profile) {
+  return !isRatingPublic(profile);
+}
+
+/**
+ * Redacts private self-assessed ratings before sending a profile to another user.
+ * - For the viewer's own profile (id === viewerId): preserves skills[].selfRating and selfAssessedRating.
+ * - For any other user: strips skills[].selfRating completely; hides numeric rating when ratedProjectsCount < 3.
+ */
+export function redactProfileForViewer(profile, viewerId = null) {
+  if (!profile) return null;
+  const isSelf = Boolean(viewerId && profile.id === viewerId);
+  const visible = isRatingPublic(profile);
+  const ratedCount = getRatedProjectsCount(profile);
+
+  if (isSelf) {
+    return {
+      ...profile,
+      ratedProjectsCount: ratedCount,
+      ratingVisible: visible,
+      isNewcomer: !visible
+    };
+  }
+
+  const copy = { ...profile };
+  delete copy.selfAssessedRating;
+  delete copy.email;
+
+  return {
+    ...copy,
+    rating: visible && Number.isFinite(Number(profile.rating)) && Number(profile.rating) > 0
+      ? Number(profile.rating)
+      : null,
+    ratingSource: visible ? 'teammates' : 'newcomer',
+    ratingVisible: visible,
+    isNewcomer: !visible,
+    ratedProjectsCount: visible ? ratedCount : null,
+    skills: Array.isArray(profile.skills)
+      ? profile.skills.filter(s => s && s.role).map(s => ({ role: s.role }))
+      : []
+  };
+}
+
+/**
+ * Redacts a computed teamProfile for public viewing:
+ * - avgRating averages ONLY members whose rating is public (>= 3 rated projects); null if none.
+ * - strips self-assessed skill star counts (maxRating, minRating, avgRating, coveredMaxRating, holder.selfRating).
+ */
+export function redactTeamProfileForViewer(teamProfile, rawMembers = []) {
+  if (!teamProfile) return null;
+  const membersList = Array.isArray(rawMembers) ? rawMembers.filter(Boolean) : [];
+  const memberById = new Map(membersList.map(m => [m.id, m]));
+
+  const publicRatings = membersList
+    .filter(m => isRatingPublic(m) && Number.isFinite(Number(m.rating)) && Number(m.rating) > 0)
+    .map(m => Number(m.rating));
+  const ratedMemberCount = publicRatings.length;
+  const newcomerCount = membersList.filter(m => isNewcomerProfile(m)).length;
+  const publicAvg = ratedMemberCount > 0
+    ? Number((publicRatings.reduce((s, n) => s + n, 0) / ratedMemberCount).toFixed(2))
+    : null;
+
+  const stripOffered = item => ({
+    role: item.role,
+    count: item.count ?? (Array.isArray(item.holders) ? item.holders.length : 1),
+    holders: Array.isArray(item.holders)
+      ? item.holders.map(h => {
+          const full = memberById.get(h.id);
+          return {
+            id: h.id,
+            username: h.username || full?.username || 'Member',
+            isNewcomer: full ? isNewcomerProfile(full) : Boolean(h.isNewcomer)
+          };
+        })
+      : []
+  });
+
+  const stripFulfilled = item => ({
+    role: item.role,
+    minRating: item.minRating,
+    requestedBy: item.requestedBy || [],
+    count: item.count ?? (Array.isArray(item.requestedBy) ? item.requestedBy.length : 1)
+  });
+
+  return {
+    ...teamProfile,
+    avgRating: publicAvg,
+    ratedMemberCount,
+    newcomerCount,
+    offeredRoles: Array.isArray(teamProfile.offeredRoles)
+      ? teamProfile.offeredRoles.map(stripOffered)
+      : [],
+    fulfilledRequiredRoles: Array.isArray(teamProfile.fulfilledRequiredRoles)
+      ? teamProfile.fulfilledRequiredRoles.map(stripFulfilled)
+      : [],
+    fulfilledOptionalRoles: Array.isArray(teamProfile.fulfilledOptionalRoles)
+      ? teamProfile.fulfilledOptionalRoles.map(stripFulfilled)
+      : [],
+    allRequiredRoles: Array.isArray(teamProfile.allRequiredRoles)
+      ? teamProfile.allRequiredRoles.map(stripFulfilled)
+      : []
+  };
+}
+
+/**
+ * Redacts teammate skill ratings from a team match breakdown while keeping
+ * the requesting user's own `userRating` and requested `minRating` values.
+ */
+export function redactTeamMatchForViewer(match) {
+  if (!match) return null;
+  const stripOfferedHit = r => ({ role: r.role, neededMin: r.neededMin });
+  return {
+    ...match,
+    matchedOfferedRequired: Array.isArray(match.matchedOfferedRequired)
+      ? match.matchedOfferedRequired.map(stripOfferedHit)
+      : [],
+    matchedOfferedOptional: Array.isArray(match.matchedOfferedOptional)
+      ? match.matchedOfferedOptional.map(stripOfferedHit)
+      : []
+  };
+}
+

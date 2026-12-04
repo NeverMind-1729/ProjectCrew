@@ -162,22 +162,26 @@ alter table public.project_kick_votes enable row level security;
 alter table public.project_ratings enable row level security;
 alter table public.reports enable row level security;
 
--- Initial rating is the average of self-assessed skill ratings until three project participations have ended; then average each ended project's teammate scores.
+-- Initial rating is the average of self-assessed skill ratings until teammate ratings have been received from 3 distinct projects; then average each rated project's teammate scores.
 create or replace function public.refresh_profile_rating(target uuid)
 returns void language plpgsql security definer set search_path=public as $$
-declare n integer; avg_score numeric; skill_avg numeric;
+declare n integer; rated_n integer; avg_score numeric; skill_avg numeric;
 begin
   select avg(self_rating)::numeric into skill_avg from public.skills where profile_id=target;
-  with project_averages as (
-    select p.id, avg(r.score)::numeric as project_rating
-    from public.projects p
-    join public.project_members pm on pm.project_id=p.id and pm.profile_id=target
-    left join public.project_ratings r on r.project_id=p.id and r.rated_id=target
-    where p.status in ('completed','dissolved') or pm.left_at is not null
-    group by p.id
-  ) select count(*), avg(project_rating) into n,avg_score from project_averages;
+  select count(distinct p.id) into n
+  from public.projects p
+  join public.project_members pm on pm.project_id=p.id and pm.profile_id=target
+  where p.status in ('completed','dissolved') or pm.left_at is not null;
+
+  with rated_projects as (
+    select r.project_id, avg(r.score)::numeric as project_rating
+    from public.project_ratings r
+    where r.rated_id=target
+    group by r.project_id
+  ) select count(*), avg(project_rating) into rated_n, avg_score from rated_projects;
+
   update public.profiles
-  set completed_projects=n,
-      rating=round(coalesce(case when n >= 3 and avg_score is not null then avg_score else skill_avg end, 0), 2)
+  set completed_projects=coalesce(n, 0),
+      rating=round(coalesce(case when coalesce(rated_n, 0) >= 3 and avg_score is not null then avg_score else skill_avg end, 0), 2)
   where id=target;
 end $$;

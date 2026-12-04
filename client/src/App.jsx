@@ -7,7 +7,11 @@ import {
  kickVoteThreshold,
  evaluateKickTally,
  evaluateCloseVotes,
- formatOverlapDuration
+ formatOverlapDuration,
+ MIN_RATED_PROJECTS_FOR_PUBLIC_RATING,
+ getRatedProjectsCount,
+ isRatingPublic,
+ isNewcomerProfile
 } from './projectGovernance.js';
 
 const SKILL_LEVELS={
@@ -42,8 +46,18 @@ const formatTenureStamp=iso=>{
 };
 
 const normalizeSkills=list=>Array.isArray(list)
- ? list.filter(x=>x&&x.role).map(x=>({role:x.role,selfRating:clampStars(x.selfRating,3)}))
+ ? list
+    .filter(x=>x&&x.role)
+    .map(x=>({
+     role:x.role,
+     selfRating:x.selfRating===null||x.selfRating===undefined?null:clampStars(x.selfRating,3)
+    }))
  : [];
+
+const normalizeOwnSkills=list=>normalizeSkills(list).map(x=>({
+ role:x.role,
+ selfRating:clampStars(x.selfRating,3)
+}));
 
 const normalizeRequirements=list=>Array.isArray(list)
  ? list.filter(x=>x&&x.role).map(x=>({role:x.role,minRating:clampStars(x.minRating,1)}))
@@ -64,20 +78,20 @@ const normalizePerson=p=>p
  : null;
 
 const averageSkillRating=skills=>{
- const clean=normalizeSkills(skills);
+ const clean=normalizeSkills(skills).filter(s=>s.selfRating!==null);
  if(!clean.length)return null;
  const sum=clean.reduce((acc,s)=>acc+clampStars(s.selfRating,3),0);
  return Number((sum/clean.length).toFixed(2));
 };
 
 const SEED=[
- {id:'m1',username:'RileyK',about:'I make character and environment models for small games.',rating:4.0,completedProjects:2,skills:[{role:'3D Model Artist',selfRating:4}],requirements:[{role:'Programmer',minRating:3}],optionalRequirements:[{role:'Sound Designer',minRating:2}],prohibitedRoles:[]},
- {id:'m2',username:'AvaM',about:'Indie developer who enjoys cozy, story-rich games.',rating:4.8,completedProjects:5,skills:[{role:'Programmer',selfRating:5}],requirements:[{role:'2D Artist',minRating:3}],optionalRequirements:[{role:'Story Writer',minRating:2}],prohibitedRoles:['Producer']},
- {id:'m3',username:'NoahP',about:'Sound and music for interactive projects.',rating:3.0,completedProjects:0,skills:[{role:'Sound Designer',selfRating:3}],requirements:[{role:'Programmer',minRating:2}],optionalRequirements:[],prohibitedRoles:[]},
- {id:'m4',username:'MinaS',about:'I build 2D worlds and simple animations.',rating:4.9,completedProjects:8,skills:[{role:'2D Artist',selfRating:5},{role:'Animator',selfRating:4}],requirements:[{role:'Programmer',minRating:3}],optionalRequirements:[{role:'UI/UX Designer',minRating:2}],prohibitedRoles:[]},
- {id:'m5',username:'TheoB',about:'Game programmer, learning with every project.',rating:3.0,completedProjects:1,skills:[{role:'Programmer',selfRating:3}],requirements:[{role:'3D Model Artist',minRating:2}],optionalRequirements:[{role:'Animator',minRating:1}],prohibitedRoles:['Human Resources']},
- {id:'m6',username:'SanaV',about:'I create props and 3D environments.',rating:4.7,completedProjects:4,skills:[{role:'3D Model Artist',selfRating:4}],requirements:[{role:'Sound Designer',minRating:3}],optionalRequirements:[],prohibitedRoles:[]},
- {id:'m7',username:'LeeJ',about:'Happy to collaborate on community projects.',rating:4.4,completedProjects:3,skills:[{role:'UI/UX Designer',selfRating:4}],requirements:[{role:'Programmer',minRating:3}],optionalRequirements:[{role:'2D Artist',minRating:2}],prohibitedRoles:[]}
+ {id:'m1',username:'RileyK',about:'I make character and environment models for small games.',rating:4.0,completedProjects:2,ratedProjectsCount:2,skills:[{role:'3D Model Artist',selfRating:4}],requirements:[{role:'Programmer',minRating:3}],optionalRequirements:[{role:'Sound Designer',minRating:2}],prohibitedRoles:[]},
+ {id:'m2',username:'AvaM',about:'Indie developer who enjoys cozy, story-rich games.',rating:4.8,completedProjects:5,ratedProjectsCount:5,skills:[{role:'Programmer',selfRating:5}],requirements:[{role:'2D Artist',minRating:3}],optionalRequirements:[{role:'Story Writer',minRating:2}],prohibitedRoles:['Producer']},
+ {id:'m3',username:'NoahP',about:'Sound and music for interactive projects.',rating:3.0,completedProjects:0,ratedProjectsCount:0,skills:[{role:'Sound Designer',selfRating:3}],requirements:[{role:'Programmer',minRating:2}],optionalRequirements:[],prohibitedRoles:[]},
+ {id:'m4',username:'MinaS',about:'I build 2D worlds and simple animations.',rating:4.9,completedProjects:8,ratedProjectsCount:8,skills:[{role:'2D Artist',selfRating:5},{role:'Animator',selfRating:4}],requirements:[{role:'Programmer',minRating:3}],optionalRequirements:[{role:'UI/UX Designer',minRating:2}],prohibitedRoles:[]},
+ {id:'m5',username:'TheoB',about:'Game programmer, learning with every project.',rating:3.0,completedProjects:1,ratedProjectsCount:1,skills:[{role:'Programmer',selfRating:3}],requirements:[{role:'3D Model Artist',minRating:2}],optionalRequirements:[{role:'Animator',minRating:1}],prohibitedRoles:['Human Resources']},
+ {id:'m6',username:'SanaV',about:'I create props and 3D environments.',rating:4.7,completedProjects:4,ratedProjectsCount:4,skills:[{role:'3D Model Artist',selfRating:4}],requirements:[{role:'Sound Designer',minRating:3}],optionalRequirements:[],prohibitedRoles:[]},
+ {id:'m7',username:'LeeJ',about:'Happy to collaborate on community projects.',rating:4.4,completedProjects:3,ratedProjectsCount:3,skills:[{role:'UI/UX Designer',selfRating:4}],requirements:[{role:'Programmer',minRating:3}],optionalRequirements:[{role:'2D Artist',minRating:2}],prohibitedRoles:[]}
 ];
 
 const seedInvites=[{
@@ -100,8 +114,8 @@ const SEED_TEAMS=[
   status:'active',
   created_at:new Date(Date.now()-1000*60*60*18).toISOString(),
   members:[
-   {id:'tm1',username:'DevonK',about:'Gameplay programmer focused on crisp controls and small vertical slices.',rating:4.7,completedProjects:4,skills:[{role:'Programmer',selfRating:5},{role:'Game Designer',selfRating:3}],requirements:[{role:'2D Artist',minRating:3},{role:'Sound Designer',minRating:3}],optionalRequirements:[{role:'Animator',minRating:2}],prohibitedRoles:['Producer']},
-   {id:'tm2',username:'HanaR',about:'Sound designer crafting warm ambient loops and tactile foley.',rating:4.0,completedProjects:2,skills:[{role:'Sound Designer',selfRating:4}],requirements:[{role:'Programmer',minRating:3}],optionalRequirements:[{role:'Story Writer',minRating:2}],prohibitedRoles:['Web3 Developer']}
+   {id:'tm1',username:'DevonK',about:'Gameplay programmer focused on crisp controls and small vertical slices.',rating:4.7,completedProjects:4,ratedProjectsCount:4,skills:[{role:'Programmer',selfRating:5},{role:'Game Designer',selfRating:3}],requirements:[{role:'2D Artist',minRating:3},{role:'Sound Designer',minRating:3}],optionalRequirements:[{role:'Animator',minRating:2}],prohibitedRoles:['Producer']},
+   {id:'tm2',username:'HanaR',about:'Sound designer crafting warm ambient loops and tactile foley.',rating:4.0,completedProjects:2,ratedProjectsCount:2,skills:[{role:'Sound Designer',selfRating:4}],requirements:[{role:'Programmer',minRating:3}],optionalRequirements:[{role:'Story Writer',minRating:2}],prohibitedRoles:['Web3 Developer']}
   ]
  },
  {
@@ -111,8 +125,8 @@ const SEED_TEAMS=[
   status:'active',
   created_at:new Date(Date.now()-1000*60*60*40).toISOString(),
   members:[
-   {id:'tm3',username:'ClaraV',about:'2D environment illustrator and UI generalist.',rating:4.9,completedProjects:6,skills:[{role:'2D Artist',selfRating:5},{role:'UI/UX Designer',selfRating:3}],requirements:[{role:'Programmer',minRating:3},{role:'Story Writer',minRating:3}],optionalRequirements:[{role:'Music Composer',minRating:2}],prohibitedRoles:['Human Resources']},
-   {id:'tm4',username:'TariqN',about:'Branching dialogue writer and worldbuilder.',rating:4.0,completedProjects:1,skills:[{role:'Story Writer',selfRating:4}],requirements:[{role:'2D Artist',minRating:3}],optionalRequirements:[{role:'Sound Designer',minRating:2}],prohibitedRoles:['Sales Lead']}
+   {id:'tm3',username:'ClaraV',about:'2D environment illustrator and UI generalist.',rating:4.9,completedProjects:6,ratedProjectsCount:6,skills:[{role:'2D Artist',selfRating:5},{role:'UI/UX Designer',selfRating:3}],requirements:[{role:'Programmer',minRating:3},{role:'Story Writer',minRating:3}],optionalRequirements:[{role:'Music Composer',minRating:2}],prohibitedRoles:['Human Resources']},
+   {id:'tm4',username:'TariqN',about:'Branching dialogue writer and worldbuilder.',rating:4.0,completedProjects:1,ratedProjectsCount:1,skills:[{role:'Story Writer',selfRating:4}],requirements:[{role:'2D Artist',minRating:3}],optionalRequirements:[{role:'Sound Designer',minRating:2}],prohibitedRoles:['Sales Lead']}
   ]
  },
  {
@@ -122,8 +136,8 @@ const SEED_TEAMS=[
   status:'active',
   created_at:new Date(Date.now()-1000*60*60*72).toISOString(),
   members:[
-   {id:'tm5',username:'ArjunM',about:'Backend & API engineer focused on clean schemas and snappy endpoints.',rating:4.6,completedProjects:5,skills:[{role:'Backend Developer',selfRating:4},{role:'Cloud Engineer',selfRating:4}],requirements:[{role:'Frontend Developer',minRating:3},{role:'Product Designer',minRating:3}],optionalRequirements:[{role:'QA Engineer',minRating:2}],prohibitedRoles:['Web3 Developer']},
-   {id:'tm6',username:'ElenaS',about:'Product and UI/UX designer focused on clear typography and accessibility.',rating:4.0,completedProjects:2,skills:[{role:'Product Designer',selfRating:4},{role:'UI/UX Designer',selfRating:4}],requirements:[{role:'Backend Developer',minRating:3}],optionalRequirements:[{role:'Technical Writer',minRating:2}],prohibitedRoles:['Producer']}
+   {id:'tm5',username:'ArjunM',about:'Backend & API engineer focused on clean schemas and snappy endpoints.',rating:4.6,completedProjects:5,ratedProjectsCount:5,skills:[{role:'Backend Developer',selfRating:4},{role:'Cloud Engineer',selfRating:4}],requirements:[{role:'Frontend Developer',minRating:3},{role:'Product Designer',minRating:3}],optionalRequirements:[{role:'QA Engineer',minRating:2}],prohibitedRoles:['Web3 Developer']},
+   {id:'tm6',username:'ElenaS',about:'Product and UI/UX designer focused on clear typography and accessibility.',rating:4.0,completedProjects:2,ratedProjectsCount:2,skills:[{role:'Product Designer',selfRating:4},{role:'UI/UX Designer',selfRating:4}],requirements:[{role:'Backend Developer',minRating:3}],optionalRequirements:[{role:'Technical Writer',minRating:2}],prohibitedRoles:['Producer']}
   ]
  }
 ];
@@ -159,7 +173,7 @@ const formatRelativeTime=iso=>{
 
 const roleFits=(need,skills)=>{
  const found=(skills||[]).find(s=>s.role.toLowerCase()===need.role.toLowerCase());
- return Boolean(found&&clampStars(found.selfRating,3)>=clampStars(need.minRating,1));
+ return Boolean(found&&found.selfRating!==null&&clampStars(found.selfRating,3)>=clampStars(need.minRating,1));
 };
 const hasProhibited=(prohibitedRoles,skills)=>{
  if(!prohibitedRoles?.length||!skills?.length)return false;
@@ -170,10 +184,9 @@ const exact=(requirements,skills)=>requirements.length>0&&requirements.every(r=>
 const matches=(requirements,skills)=>requirements.filter(r=>roleFits(r,skills)).length;
 const numericRating=p=>{
  if(!p)return 0;
- const completed=Number(p.completedProjects||0);
  const avg=averageSkillRating(p.skills);
  const stored=Number(p.rating);
- if(completed<3){
+ if(!isRatingPublic(p)){
   if(avg!==null)return avg;
   return Number.isFinite(stored)&&stored>0?stored:0;
  }
@@ -184,12 +197,35 @@ const shownRating=p=>{
  const n=numericRating(p);
  return n>0?n.toFixed(1):'—';
 };
-const ratingSourceLabel=p=>(Number(p?.completedProjects||0)>=3?'Teammate avg':'Self-assessed avg');
+const shownPublicRating=p=>{
+ if(!p||!isRatingPublic(p))return null;
+ const stored=Number(p.rating);
+ return Number.isFinite(stored)&&stored>0?stored.toFixed(1):null;
+};
+const ratingSourceLabel=p=>(isRatingPublic(p)?'Teammate avg':'Newcomer');
+const getPublicTeamRating=(teamProfile,members=[])=>{
+ if(teamProfile&&teamProfile.ratedMemberCount!==undefined){
+  const n=Number(teamProfile.avgRating);
+  return {
+   avgRating:teamProfile.ratedMemberCount>0&&Number.isFinite(n)&&n>0?n:null,
+   ratedMemberCount:Number(teamProfile.ratedMemberCount||0),
+   newcomerCount:Number(teamProfile.newcomerCount||0)
+  };
+ }
+ const list=Array.isArray(members)?members.filter(Boolean):[];
+ const rated=list.filter(m=>isRatingPublic(m)&&Number(m.rating)>0).map(m=>Number(m.rating));
+ const newcomerCount=list.filter(m=>isNewcomerProfile(m)).length;
+ return {
+  avgRating:rated.length?Number((rated.reduce((s,x)=>s+x,0)/rated.length).toFixed(2)):null,
+  ratedMemberCount:rated.length,
+  newcomerCount
+ };
+};
 const activeProject=(u,projects)=>projects.find(p=>p.status==='active'&&p.members.some(m=>m.id===u.id)&&!(p.leftMemberIds||[]).includes(u.id));
 const byRating=(a,b)=>numericRating(b)-numericRating(a)||(b.completedProjects||0)-(a.completedProjects||0);
 const persist=(key,value)=>localStorage.setItem(key,JSON.stringify(value));
 const load=(key,fallback)=>{try{return JSON.parse(localStorage.getItem(key))??fallback}catch{return fallback}};
-const demoUser=()=>({id:'demo-user',username:'JordanD',about:'',rating:0,completedProjects:0,skills:[],requirements:[],optionalRequirements:[],prohibitedRoles:[],profileComplete:false});
+const demoUser=()=>({id:'demo-user',username:'JordanD',about:'',rating:0,completedProjects:0,ratedProjectsCount:0,isNewcomer:true,ratingVisible:false,skills:[],requirements:[],optionalRequirements:[],prohibitedRoles:[],profileComplete:false});
 
 function StarIcon({filled,size=18}){
  return (
@@ -236,6 +272,10 @@ function StarBadge({value,suffix=''}){
    <em>{value}/5{suffix}</em>
   </span>
  );
+}
+
+function NewcomerBadge({title='Shown until this member receives ratings from 3 projects'}){
+ return <span className="newcomer-tag" title={title}>Newcomer</span>;
 }
 
 function HighlightText({text,query}){
@@ -635,13 +675,24 @@ function PersonCard({
  onOpenInvites,
  isTeamInvite=false
 }){
- const reqHit=skill=>highlightRequired.some(need=>need.role.toLowerCase()===skill.role.toLowerCase()&&clampStars(skill.selfRating,3)>=clampStars(need.minRating,1));
- const optHit=skill=>highlightOptional.some(need=>need.role.toLowerCase()===skill.role.toLowerCase()&&clampStars(skill.selfRating,3)>=clampStars(need.minRating,1));
+ const serverReqSet=Array.isArray(person.matchedRequiredRoles)
+  ? new Set(person.matchedRequiredRoles.map(r=>String(r||'').toLowerCase()))
+  : null;
+ const serverOptSet=Array.isArray(person.matchedOptionalRoles)
+  ? new Set(person.matchedOptionalRoles.map(r=>String(r||'').toLowerCase()))
+  : null;
+ const reqHit=skill=>serverReqSet
+  ? serverReqSet.has(skill.role.toLowerCase())
+  : highlightRequired.some(need=>need.role.toLowerCase()===skill.role.toLowerCase()&&skill.selfRating!==null&&clampStars(skill.selfRating,3)>=clampStars(need.minRating,1));
+ const optHit=skill=>serverOptSet
+  ? serverOptSet.has(skill.role.toLowerCase())
+  : highlightOptional.some(need=>need.role.toLowerCase()===skill.role.toLowerCase()&&skill.selfRating!==null&&clampStars(skill.selfRating,3)>=clampStars(need.minRating,1));
  const visibleSkills=(person.skills||[]).slice(0,5);
  const extraSkillCount=Math.max(0,(person.skills||[]).length-visibleSkills.length);
  const visibleNeeds=(person.requirements||[]).slice(0,3);
  const extraNeedCount=Math.max(0,(person.requirements||[]).length-visibleNeeds.length);
- const ratingText=shownRating(person);
+ const publicRating=shownPublicRating(person);
+ const newcomer=isNewcomerProfile(person)||!publicRating;
  return (
   <article className="person-card polished-card">
    <button type="button" className="person-main" onClick={()=>onOpen(person)}>
@@ -649,14 +700,16 @@ function PersonCard({
     <span className="person-copy">
      <span className="person-name-row">
       <strong>{person.username}</strong>
-      {(person.completedProjects||0)<3&&<span className="rating-origin">Self avg</span>}
+      {newcomer&&<NewcomerBadge/>}
      </span>
      {person.about
       ? <span className="person-bio">{person.about}</span>
       : <small>{person.skills.map(s=>s.role).join('  ·  ')||'No description added yet.'}</small>}
     </span>
     <span className="ratingbox rating-badge">
-     <b><StarIcon filled size={13}/> {ratingText}</b>
+     {newcomer
+      ? <b className="newcomer-rating-label">Newcomer</b>
+      : <b><StarIcon filled size={13}/> {publicRating}</b>}
      <small>{person.completedProjects||0} {(person.completedProjects||0)===1?'project':'projects'}</small>
     </span>
    </button>
@@ -667,7 +720,7 @@ function PersonCard({
       const isOpt=!isReq&&optHit(s);
       return (
        <span className={`tag role-star-tag${isReq?' tag-req-hit':isOpt?' tag-opt-hit':''}`} key={s.role}>
-        {s.role} <StarIcon filled size={11}/> {clampStars(s.selfRating,3)}/5
+        {s.role}
        </span>
       );
      })}
@@ -747,10 +800,10 @@ function TeamProfileBreakdown({teamProfile,compact=false}){
         <div>
          <b>{item.role}</b>
          {!compact&&item.holders?.length>0&&(
-          <small>{item.holders.map(h=>`${h.username} (${h.selfRating}★)`).join(', ')}</small>
+          <small>{item.holders.map(h=>h.username).join(', ')}</small>
          )}
         </div>
-        <span className="star-mini"><StarIcon filled size={11}/> {item.maxRating}/5</span>
+        <span className="star-mini">{item.count>1?`${item.count} members`:'Offered'}</span>
        </div>
       ))}
      </div>
@@ -831,6 +884,7 @@ function TeamProfileBreakdown({teamProfile,compact=false}){
 
 function TeamCard({team,onOpenTeam,onOpenMember,onRequestJoin,onWithdrawJoin,busy}){
  const tp=team.teamProfile||computeTeamProfile(team.members||[]);
+ const teamRating=getPublicTeamRating(tp,team.members||[]);
  const match=team.match||{};
  const isPending=team.joinRequestStatus==='voting';
  const fillsReq=Boolean(match.fillsRequired);
@@ -850,7 +904,9 @@ function TeamCard({team,onOpenTeam,onOpenMember,onRequestJoin,onWithdrawJoin,bus
       <div className="team-submeta">
        <span>{tp.memberCount} {tp.memberCount===1?'member':'members'}</span>
        <span>·</span>
-       <span className="inline-star"><StarIcon filled size={12}/> {tp.avgRating>0?tp.avgRating.toFixed(1):'—'} avg</span>
+       {teamRating.avgRating!==null
+        ? <span className="inline-star"><StarIcon filled size={12}/> {teamRating.avgRating.toFixed(1)} avg{teamRating.newcomerCount>0?` (${teamRating.newcomerCount} newcomer${teamRating.newcomerCount===1?'':'s'})`:''}</span>
+        : <NewcomerBadge title="No teammates on this crew have received ratings from 3 projects yet"/>}
        {team.created_at&&<><span>·</span><span>Formed {formatRelativeTime(team.created_at)}</span></>}
       </div>
      </div>
@@ -879,8 +935,8 @@ function TeamCard({team,onOpenTeam,onOpenMember,onRequestJoin,onWithdrawJoin,bus
      <b>Team offers you</b>
      <div className="tags">
       {offeredHits.map(r=>(
-       <span className="tag role-star-tag need" key={'of-'+r.role}>
-        {r.role} <StarIcon filled size={11}/> {r.teamMaxRating}/5
+       <span className="tag role-star-tag need" key={'of-'+r.role} title={r.neededMin?`Meets your ${r.neededMin}★+ preference`:undefined}>
+        {r.role}{r.neededMin?` (fits ${r.neededMin}★+)`:''}
        </span>
       ))}
      </div>
@@ -892,7 +948,7 @@ function TeamCard({team,onOpenTeam,onOpenMember,onRequestJoin,onWithdrawJoin,bus
      <span className="strip-label">Offers</span>
      <div className="tags">
       {tp.offeredRoles.slice(0,5).map(r=>(
-       <span className="tag role-star-tag" key={r.role}>{r.role} <StarIcon filled size={10}/> {r.maxRating}/5</span>
+       <span className="tag role-star-tag" key={r.role}>{r.role}</span>
       ))}
       {tp.offeredRoles.length>5&&<span className="tag tag-more">+{tp.offeredRoles.length-5}</span>}
      </div>
@@ -939,6 +995,7 @@ function TeamCard({team,onOpenTeam,onOpenMember,onRequestJoin,onWithdrawJoin,bus
       <button type="button" className="mini-member-chip" key={m.id} onClick={()=>onOpenMember(m)}>
        <i>{(m.username||'M').slice(0,2).toUpperCase()}</i>
        <span>{m.username}</span>
+       {isNewcomerProfile(m)&&<em className="mini-newcomer-dot" title="Newcomer">New</em>}
       </button>
      ))}
     </div>
@@ -1015,6 +1072,7 @@ export default function App(){
  const [ratingProject,setRatingProject]=useState(null);
  const [reportText,setReportText]=useState('');
  const [serverSuggestions,setServerSuggestions]=useState(null);
+ const [serverSearchResult,setServerSearchResult]=useState(null);
  const [serverTeamSuggestions,setServerTeamSuggestions]=useState(null);
  const [teamsLoading,setTeamsLoading]=useState(false);
  const [teamsError,setTeamsError]=useState('');
@@ -1091,15 +1149,49 @@ export default function App(){
   }
  };
 
- const loadAvailablePeople=async(activeToken=token,silent=false)=>{
+ const loadAvailablePeople=async(activeToken=token,silent=false,options={})=>{
   if(!activeToken)return;
   if(!silent)setSearchLoading(true);
   setSearchError('');
   try{
-   const rows=await api('/people/search',{token:activeToken});
+   const params=new URLSearchParams();
+   if(options.includeTeamFit)params.set('includeTeamFit','1');
+   const qs=params.toString();
+   const rows=await api(`/people/search${qs?`?${qs}`:''}`,{token:activeToken});
    setServerAvailable((rows||[]).map(normalizePerson));
   }catch(err){
    setSearchError(err.message||'Could not load available members.');
+  }finally{
+   if(!silent)setSearchLoading(false);
+  }
+ };
+
+ const loadFilteredSearch=async(activeToken=token,silent=false)=>{
+  if(!activeToken)return;
+  if(!silent)setSearchLoading(true);
+  setSearchError('');
+  try{
+   const params=new URLSearchParams();
+   params.set('meta','1');
+   if(searchQuery.trim())params.set('q',searchQuery.trim());
+   if(searchMinRating>0)params.set('minProfileRating',String(searchMinRating));
+   if(searchNeeds.length)params.set('required',JSON.stringify(searchNeeds));
+   if(searchOptional.length)params.set('optional',JSON.stringify(searchOptional));
+   if(searchProhibited.length)params.set('exclude',JSON.stringify(searchProhibited));
+   if(searchMatchAll)params.set('matchAll','1');
+   if(searchSort)params.set('sort',searchSort);
+   const data=await api(`/people/search?${params.toString()}`,{token:activeToken});
+   if(Array.isArray(data)){
+    setServerSearchResult({rows:data.map(normalizePerson),totalAvailable:data.length,excludedByProhibited:0});
+   }else{
+    setServerSearchResult({
+     rows:(data?.rows||[]).map(normalizePerson),
+     totalAvailable:Number(data?.totalAvailable||0),
+     excludedByProhibited:Number(data?.excludedByProhibited||0)
+    });
+   }
+  }catch(err){
+   setSearchError(err.message||'Could not search available members.');
   }finally{
    if(!silent)setSearchLoading(false);
   }
@@ -1115,7 +1207,7 @@ export default function App(){
  const openProfileEditor=source=>{
   setDraft({
    about:source?.about||'',
-   skills:normalizeSkills(source?.skills),
+   skills:normalizeOwnSkills(source?.skills),
    requirements:normalizeRequirements(source?.requirements),
    optionalRequirements:normalizeRequirements(source?.optionalRequirements),
    prohibitedRoles:normalizeProhibited(source?.prohibitedRoles)
@@ -1139,6 +1231,7 @@ export default function App(){
   setChatError('');
   setChatPersisted(null);
   setServerAvailable(null);
+  setServerSearchResult(null);
   setServerSuggestions(null);
   setServerTeamSuggestions(null);
   setSelectedTeam(null);
@@ -1150,7 +1243,7 @@ export default function App(){
   handledClosedIdsRef.current=new Set();
   setDraft({
    about:normalized.about||'',
-   skills:normalized.skills||[],
+   skills:normalizeOwnSkills(normalized.skills),
    requirements:normalized.requirements||[],
    optionalRequirements:normalized.optionalRequirements||[],
    prohibitedRoles:normalized.prohibitedRoles||[]
@@ -1343,7 +1436,7 @@ export default function App(){
          skills:[],
          requirements:[]
         });
-     return {id:r.id,person:cand};
+     return {id:r.id,person:cand,teamFit:r.teamFit||null};
     });
     votes=Object.fromEntries((rows||[]).map(r=>[r.id,Object.fromEntries((r.votes||[]).map(v=>[v.voter_id,v.approve]))]));
    }catch{}
@@ -1462,6 +1555,9 @@ export default function App(){
  const hasSearchFilters=roleFilterCount>0||Boolean(searchQuery.trim())||searchMinRating>0;
 
  const searchStats=useMemo(()=>{
+  if(token&&serverSearchResult){
+   return serverSearchResult;
+  }
   const q=searchQuery.trim().toLowerCase();
   const base=activeAvailablePool;
   let excludedByProhibited=0;
@@ -1493,7 +1589,7 @@ export default function App(){
    return (b.coverage-a.coverage)||(b.optionalMatched-a.optionalMatched)||byRating(a,b)||a.username.localeCompare(b.username);
   });
   return {rows,totalAvailable:base.length,excludedByProhibited};
- },[activeAvailablePool,searchQuery,searchMinRating,searchNeeds,searchOptional,searchProhibited,searchMatchAll,searchSort]);
+ },[token,serverSearchResult,activeAvailablePool,searchQuery,searchMinRating,searchNeeds,searchOptional,searchProhibited,searchMatchAll,searchSort]);
 
  const searched=searchStats.rows;
 
@@ -1520,7 +1616,7 @@ export default function App(){
  const personById=id=>{
   if(!id)return null;
   if(id===user?.id)return user;
-  const fromServer=(serverAvailable||[]).find(p=>p.id===id)||(serverSuggestions||[]).find(p=>p.id===id);
+  const fromServer=(serverSearchResult?.rows||[]).find(p=>p.id===id)||(serverAvailable||[]).find(p=>p.id===id)||(serverSuggestions||[]).find(p=>p.id===id);
   if(fromServer)return fromServer;
   const fromInvite=inbox.find(i=>i.senderId===id&&i.senderProfile)?.senderProfile||inbox.find(i=>i.recipientId===id&&i.recipientProfile)?.recipientProfile;
   if(fromInvite)return fromInvite;
@@ -1590,6 +1686,7 @@ export default function App(){
   setServerTeamSuggestions(null);
   setSelectedTeam(null);
   setServerAvailable(null);
+  setServerSearchResult(null);
   setThreads([]);
   setSelectedThread(null);
   setProjectMessagesById({});
@@ -1609,7 +1706,7 @@ export default function App(){
  };
 
  const saveProfile=async()=>{
-  const skills=normalizeSkills(draft.skills);
+  const skills=normalizeOwnSkills(draft.skills);
   const prohibitedRoles=normalizeProhibited(draft.prohibitedRoles);
   const blockedSet=new Set(prohibitedRoles.map(r=>r.toLowerCase()));
   const requirements=normalizeRequirements(draft.requirements).filter(r=>!blockedSet.has(r.role.toLowerCase()));
@@ -1618,7 +1715,7 @@ export default function App(){
   if(!skills.length)return notify('Add at least one role to your profile.');
   const payload={about:draft.about||'',skills,requirements,optionalRequirements,prohibitedRoles};
   const skillAvg=averageSkillRating(skills)??0;
-  let updated={...user,...payload,profileComplete:true,rating:(user.completedProjects||0)<3?skillAvg:user.rating};
+  let updated={...user,...payload,profileComplete:true,rating:isNewcomerProfile(user)?skillAvg:user.rating};
   if(token){
    try{
     updated=normalizePerson(await api('/me/profile',{method:'PUT',token,body:payload}));
@@ -1638,8 +1735,8 @@ export default function App(){
    loadTeamSuggestions(token,true);
   }
   setView('suggestions');
-  notify((updated.completedProjects||0)<3
-   ? `Profile saved. Starting rating: ${shownRating(updated)} / 5 from your self-assessed roles.`
+  notify(isNewcomerProfile(updated)
+   ? `Profile saved. Your self-assessed average (${shownRating(updated)}★) is used privately for matching while others see a Newcomer tag until 3 rated projects.`
    : 'Profile saved.');
  };
 
@@ -1652,10 +1749,19 @@ export default function App(){
  },[view,token,project]);
 
  useEffect(()=>{
-  if(token&&(view==='search'||modal==='composeInvite'||modal==='nominate')){
-   loadAvailablePeople(token);
+  if(token&&(modal==='composeInvite'||modal==='nominate')){
+   loadAvailablePeople(token,false,{includeTeamFit:modal==='nominate'});
   }
- },[token,view,modal]);
+ },[token,modal]);
+
+ useEffect(()=>{
+  if(!token||view!=='search')return;
+  const delay=searchQuery.trim()?180:0;
+  const timer=setTimeout(()=>{
+   loadFilteredSearch(token);
+  },delay);
+  return ()=>clearTimeout(timer);
+ },[token,view,searchQuery,searchMinRating,searchNeeds,searchOptional,searchProhibited,searchMatchAll,searchSort]);
 
  useEffect(()=>{
   if(token&&view==='invites'&&user){
@@ -2863,8 +2969,8 @@ export default function App(){
     (p.skills||[]).some(s=>s.role.toLowerCase().includes(q))
    )
    .map(p=>{
-    const match=evaluateTeamMatch(p,tp);
-    const hasConflict=match.reason==='team_prohibits_user_role'||match.reason==='user_prohibits_team_required'||match.reason==='user_prohibits_team_offered';
+    const match=token&&p.teamFit?p.teamFit:evaluateTeamMatch(p,tp);
+    const hasConflict=Boolean(match.hasConflict)||match.reason==='team_prohibits_user_role'||match.reason==='user_prohibits_team_required'||match.reason==='user_prohibits_team_offered';
     const conflictText=match.reason==='team_prohibits_user_role'
      ? `Holds team-prohibited role (${(match.conflicts||[]).join(', ')})`
      : match.reason==='user_prohibits_team_required'
@@ -2883,7 +2989,7 @@ export default function App(){
    return byRating(a.person,b.person)||a.person.username.localeCompare(b.person.username);
   });
   return rows.slice(0,40);
- },[project,activeAvailablePool,user?.id,nominateQuery,nominateHideConflicts,activeTeamProfile]);
+ },[project,activeAvailablePool,user?.id,nominateQuery,nominateHideConflicts,activeTeamProfile,token]);
 
  const waitingVoteCount=(project?.joinRequests?.length||0)+(project?.kickProposals?.length||0);
  const pendingRatingsTotal=useMemo(()=>{
@@ -2952,7 +3058,11 @@ export default function App(){
      <button className="avatar" onClick={()=>user.profileComplete&&setView('profile')}>{user.username.slice(0,2).toUpperCase()}</button>
      <div>
       <strong>{user.username}</strong>
-      <small>Rating: {shownRating(user)}  |  {user.completedProjects} projects</small>
+      <small>
+       {isNewcomerProfile(user)
+        ? `Newcomer (${getRatedProjectsCount(user)}/${MIN_RATED_PROJECTS_FOR_PUBLIC_RATING} rated)`
+        : `★ ${shownRating(user)}`}  |  {user.completedProjects} projects
+      </small>
      </div>
      <button className="logout" title="Sign out" onClick={signOut}>Sign out</button>
     </div>
@@ -2962,7 +3072,9 @@ export default function App(){
     <header className="topbar">
      <div className="crumb">Workspace&nbsp; / &nbsp;<b>{nav.find(x=>x[0]===view)?.[1]||'Profile setup'}</b></div>
      <div className="top-pills">
-      <span>Rating: {shownRating(user)}</span>
+      {isNewcomerProfile(user)
+       ? <span className="newcomer-top-pill" title="Your self-assessed ratings are used privately for matching until you receive ratings from 3 projects">Newcomer · {getRatedProjectsCount(user)}/{MIN_RATED_PROJECTS_FOR_PUBLIC_RATING} rated</span>
+       : <span>Rating: ★ {shownRating(user)}</span>}
       {project&&<span className="busy-pill">On a project</span>}
      </div>
     </header>
@@ -2998,8 +3110,8 @@ export default function App(){
        </label>
        <div className="baseline-note">
         {draftSkillAvg!==null
-         ? <>Starting rating preview: <b>★ {draftSkillAvg.toFixed(1)} / 5</b> — averaged from your {draft.skills.length} self-assessed {draft.skills.length===1?'role':'roles'}. After three completed projects, your rating becomes the average of teammate feedback.</>
-         : <>Your initial profile rating is calculated automatically as the average of your self-assessed skill ratings. After three completed projects, it switches to average teammate feedback.</>}
+         ? <>Private matching rating preview: <b>★ {draftSkillAvg.toFixed(1)} / 5</b> — averaged from your {draft.skills.length} self-assessed {draft.skills.length===1?'role':'roles'}. <b>Hidden from other users:</b> everyone sees a <b>Newcomer</b> tag until you receive teammate ratings from {MIN_RATED_PROJECTS_FOR_PUBLIC_RATING} different projects, while the server uses your self-assessed rating for matchmaking.</>
+         : <>Your self-assessed skill ratings are used privately by the server for matchmaking and stay hidden from other users. Others see a <b>Newcomer</b> tag until you receive teammate ratings from {MIN_RATED_PROJECTS_FOR_PUBLIC_RATING} different projects.</>}
        </div>
        <button className="button" onClick={saveProfile}>Save profile</button>
       </section>
@@ -3086,7 +3198,7 @@ export default function App(){
          <button type="button" className="button light small" onClick={applyProfileFiltersToSearch}>Use my profile filters</button>
         )}
         {token&&(
-         <button type="button" className="button ghost small" disabled={searchLoading} onClick={()=>loadAvailablePeople(token)}>
+         <button type="button" className="button ghost small" disabled={searchLoading} onClick={()=>loadFilteredSearch(token)}>
           {searchLoading?'Refreshing...':'Refresh'}
          </button>
         )}
@@ -3380,7 +3492,11 @@ export default function App(){
              <span>
               <span className="invite-person-name">
                <b>{otherName||'Member'}</b>
-               {otherProfile&&<span className="invite-mini-rating"><StarIcon filled size={11}/> {shownRating(otherProfile)} · {otherProfile.completedProjects||0} proj</span>}
+               {otherProfile&&(
+                isNewcomerProfile(otherProfile)||!shownPublicRating(otherProfile)
+                 ? <><NewcomerBadge/><span className="tiny-muted">· {otherProfile.completedProjects||0} proj</span></>
+                 : <span className="invite-mini-rating"><StarIcon filled size={11}/> {shownPublicRating(otherProfile)} · {otherProfile.completedProjects||0} proj</span>
+               )}
               </span>
               <span className="invite-meta-line">
                {isReceived?'Invited you':'You invited'} · {sourceLabel}
@@ -3395,7 +3511,7 @@ export default function App(){
             <div className="tags invite-skill-tags">
              {otherProfile.skills.slice(0,4).map(s=>(
               <span className="tag role-star-tag" key={s.role}>
-               {s.role} <StarIcon filled size={10}/> {clampStars(s.selfRating,3)}/5
+               {s.role}
               </span>
              ))}
              {otherProfile.skills.length>4&&<span className="tag tag-more">+{otherProfile.skills.length-4}</span>}
@@ -3616,11 +3732,17 @@ export default function App(){
      const kickProposals=project.kickProposals||[];
      const formerMembers=(project.allMembers||[]).filter(m=>Boolean(m.leftAt)&&m.id!==user.id);
      const ratableFormerById=new Map((token?(project.ratableMembers||[]):computeDemoRatingClassification(project).ratable).map(m=>[m.id,m]));
+     const activePublicTeamRating=getPublicTeamRating(activeTeamProfile,project.members||[]);
      return (
       <>
        <div className="welcome">
         <div>
-         <div className="eyebrow">Active team  |  {totalMembers} {totalMembers===1?'member':'members'}{activeTeamProfile?.avgRating>0?`  |  ★ ${activeTeamProfile.avgRating.toFixed(1)} avg`:''}</div>
+         <div className="eyebrow">
+          Active team  |  {totalMembers} {totalMembers===1?'member':'members'}
+          {activePublicTeamRating.avgRating!==null
+           ? `  |  ★ ${activePublicTeamRating.avgRating.toFixed(1)} avg`
+           : '  |  Newcomer team'}
+         </div>
          <h1>{project.name}</h1>
          <p>{project.idea}</p>
         </div>
@@ -3825,16 +3947,23 @@ export default function App(){
          </div>
          {project.members.map(m=>{
           const hasOpenKick=kickProposals.some(k=>k.targetId===m.id);
+          const mPublic=shownPublicRating(m);
+          const mNewcomer=isNewcomerProfile(m)||!mPublic;
           return (
            <div className="member-row-wrap" key={m.id}>
             <button type="button" className="member-row" onClick={()=>openProfile(m)}>
              <span className="person-avatar">{m.username.slice(0,2).toUpperCase()}</span>
              <span className="member-row-copy">
-              <b>{m.username}{m.id===user.id?' (you)':''}</b>
-              {m.skills?.length>0&&<small>{m.skills.map(s=>`${s.role} ${s.selfRating}★`).join(' · ')}</small>}
+              <b className="person-name-row">
+               {m.username}{m.id===user.id?' (you)':''}
+               {mNewcomer&&<NewcomerBadge/>}
+              </b>
+              {m.skills?.length>0&&<small>{m.skills.map(s=>s.role).join(' · ')}</small>}
               {m.joinedAt&&<small className="tenure-sub">Joined {formatTenureStamp(m.joinedAt)}</small>}
              </span>
-             <span className="ratingbox">★ {shownRating(m)}  |  {m.completedProjects||0} proj</span>
+             <span className="ratingbox">
+              {mNewcomer?`Newcomer  |  ${m.completedProjects||0} proj`:`★ ${mPublic}  |  ${m.completedProjects||0} proj`}
+             </span>
             </button>
             {m.id!==user.id&&(
              hasOpenKick
@@ -3914,7 +4043,10 @@ export default function App(){
              const noCount=activeVotes.filter(([,v])=>!v).length;
              const myVote=Object.prototype.hasOwnProperty.call(rawVotes,user.id)?rawVotes[user.id]:null;
              const pct=Math.min(100,Math.round((yesCount/Math.max(1,neededYes))*100));
-             const candMatch=activeTeamProfile?evaluateTeamMatch(j.person,activeTeamProfile):null;
+             const candMatch=j.teamFit||(activeTeamProfile?evaluateTeamMatch(j.person,activeTeamProfile):null);
+             const candMatchedRoles=j.teamFit?.matchedRoles||[...(candMatch?.matchedTeamRequired||[]),...(candMatch?.matchedTeamOptional||[])].map(x=>x.role);
+             const candPublicRating=shownPublicRating(j.person);
+             const candNewcomer=isNewcomerProfile(j.person)||!candPublicRating;
              const busy=voteBusyId===j.id||removingReqId===j.id;
              return (
               <div className="join-candidate vote-card" key={j.id}>
@@ -3922,8 +4054,8 @@ export default function App(){
                 <button type="button" className="join-person" onClick={()=>openProfile(j.person)}>
                  <span className="person-avatar vote-avatar">{(j.person.username||'M').slice(0,2).toUpperCase()}</span>
                  <span className="member-row-copy">
-                  <b>{j.person.username}</b>
-                  <small>★ {shownRating(j.person)}  |  {j.person.completedProjects||0} projects</small>
+                  <b className="person-name-row">{j.person.username} {candNewcomer&&<NewcomerBadge/>}</b>
+                  <small>{candNewcomer?'Newcomer':`★ ${candPublicRating}`}  |  {j.person.completedProjects||0} projects</small>
                  </span>
                 </button>
                 <button
@@ -3942,7 +4074,7 @@ export default function App(){
                   {candMatch.fillsRequired?'Fills required role':'Fills optional role'}
                  </span>
                  <small>
-                  {[...(candMatch.matchedTeamRequired||[]),...(candMatch.matchedTeamOptional||[])].map(x=>x.role).slice(0,3).join(', ')}
+                  {candMatchedRoles.slice(0,3).join(', ')}
                  </small>
                 </div>
                )}
@@ -3950,7 +4082,7 @@ export default function App(){
                {j.person.skills?.length>0&&(
                 <div className="tags vote-tags">
                  {j.person.skills.slice(0,4).map(s=>(
-                  <span className="tag role-star-tag" key={s.role}>{s.role} <StarIcon filled size={10}/> {s.selfRating}/5</span>
+                  <span className="tag role-star-tag" key={s.role}>{s.role}</span>
                  ))}
                 </div>
                )}
@@ -4303,7 +4435,7 @@ export default function App(){
          );
         })}
        </div>
-      ):<div className="empty"><b>No project history yet.</b>Your current rating ({shownRating(user)}) is the average of your self-assessed roles.</div>}
+      ):<div className="empty"><b>No project history yet.</b>Others see you as a <b>Newcomer</b> until you receive ratings from {MIN_RATED_PROJECTS_FOR_PUBLIC_RATING} projects. Your private matching rating is ★ {shownRating(user)}.</div>}
      </>
     )}
 
@@ -4312,51 +4444,66 @@ export default function App(){
       <div className="welcome">
        <div>
         <div className="eyebrow">Your profile</div>
-        <h1>{user.username}</h1>
-        <p>Rating: {shownRating(user)} ({ratingSourceLabel(user)})  |  {user.completedProjects} completed projects</p>
+        <h1 className="person-name-row">{user.username} {isNewcomerProfile(user)&&<NewcomerBadge title={`Visible to others until you receive ratings from ${MIN_RATED_PROJECTS_FOR_PUBLIC_RATING} projects`}/>}</h1>
+        <p>
+         {isNewcomerProfile(user)
+          ? <>Shown publicly as <b>Newcomer</b> ({getRatedProjectsCount(user)}/{MIN_RATED_PROJECTS_FOR_PUBLIC_RATING} rated projects)  |  Private matching rating: ★ {shownRating(user)}  |  {user.completedProjects} completed projects</>
+          : <>Public rating: ★ {shownRating(user)} (Teammate avg across {getRatedProjectsCount(user)} rated projects)  |  {user.completedProjects} completed projects</>}
+        </p>
         {token&&user.email&&<p className="private-email">Private email: <b>{user.email}</b></p>}
        </div>
        <button className="button" onClick={()=>openProfileEditor(user)}>Edit profile</button>
       </div>
-      <section className="panel profile-view"><ProfileDetails person={user}/></section>
+      <section className="panel profile-view"><ProfileDetails person={user} isSelf/></section>
      </>
     )}
    </main>
 
-   {modal==='person'&&selected&&(
-    <Modal onClose={()=>setModal('')}>
-     <div className="profileModalHead">
-      <span className="avatar">{selected.username.slice(0,2).toUpperCase()}</span>
-      <div>
-       <h2>{selected.username}</h2>
-       <p>Rating: {shownRating(selected)} ({ratingSourceLabel(selected)})  |  {selected.completedProjects||0} completed projects</p>
+   {modal==='person'&&selected&&(()=>{
+    const viewingSelf=selected.id===user?.id;
+    const selPublic=shownPublicRating(selected);
+    const selNewcomer=isNewcomerProfile(selected)||!selPublic;
+    return (
+     <Modal onClose={()=>setModal('')}>
+      <div className="profileModalHead">
+       <span className="avatar">{selected.username.slice(0,2).toUpperCase()}</span>
+       <div>
+        <h2 className="person-name-row">{selected.username} {selNewcomer&&<NewcomerBadge/>}</h2>
+        <p>
+         {selNewcomer
+          ? `Newcomer · Rating shown after ${MIN_RATED_PROJECTS_FOR_PUBLIC_RATING} rated projects  |  ${selected.completedProjects||0} completed projects`
+          : `Rating: ★ ${selPublic} (Teammate avg)  |  ${selected.completedProjects||0} completed projects`}
+        </p>
+       </div>
       </div>
-     </div>
-     <ProfileDetails person={selected}/>
-     <div className="profileFacts">
-      <div><strong>★ {shownRating(selected)}</strong><span>{ratingSourceLabel(selected)}</span></div>
-      <div><strong>{selected.completedProjects||0}</strong><span>Projects completed</span></div>
-     </div>
-     <div className="modalfoot">
-      <button type="button" className="button ghost" onClick={()=>setModal('')}>Close</button>
-      {selected.id!==user.id&&project&&!project.members.some(m=>m.id===selected.id)&&(
-       (project.joinRequests||[]).some(j=>j.person?.id===selected.id)
-        ? <button type="button" className="button light" onClick={()=>{setModal('');setView('project');}}>View in vote queue</button>
-        : <button type="button" className="button light" disabled={nominateBusyId===selected.id} onClick={async()=>{await nominatePerson(selected);setModal('');}}>
-           {nominateBusyId===selected.id?'Proposing...':'Propose for vote'}
-          </button>
-      )}
-      {selected.id!==user.id&&(!project||!project.members.some(m=>m.id===selected.id))&&(
-       getInviteStateForPerson(selected.id)==='sent'
-        ? <button type="button" className="button invite-sent-btn" onClick={()=>{setModal('');openInvites('sent');}}>View sent invite</button>
-        : getInviteStateForPerson(selected.id)==='received'
-         ? <button type="button" className="button light" onClick={()=>{setModal('');openInvites('received');}}>Respond to invite</button>
-         : <button type="button" className="button" onClick={()=>invitePerson(selected)}>{project?'Invite to team':'Invite to project'}</button>
-      )}
-     </div>
-     {selected.id!==user.id&&<button className="textbtn report" onClick={showReport}>Report profile</button>}
-    </Modal>
-   )}
+      <ProfileDetails person={viewingSelf?user:selected} isSelf={viewingSelf}/>
+      <div className="profileFacts">
+       {selNewcomer
+        ? <div><strong>Newcomer</strong><span>{viewingSelf?`Private avg ★ ${shownRating(user)} (${getRatedProjectsCount(user)}/${MIN_RATED_PROJECTS_FOR_PUBLIC_RATING} rated)`:`Rated after ${MIN_RATED_PROJECTS_FOR_PUBLIC_RATING} projects`}</span></div>
+        : <div><strong>★ {selPublic}</strong><span>Teammate avg</span></div>}
+       <div><strong>{selected.completedProjects||0}</strong><span>Projects completed</span></div>
+      </div>
+      <div className="modalfoot">
+       <button type="button" className="button ghost" onClick={()=>setModal('')}>Close</button>
+       {!viewingSelf&&project&&!project.members.some(m=>m.id===selected.id)&&(
+        (project.joinRequests||[]).some(j=>j.person?.id===selected.id)
+         ? <button type="button" className="button light" onClick={()=>{setModal('');setView('project');}}>View in vote queue</button>
+         : <button type="button" className="button light" disabled={nominateBusyId===selected.id} onClick={async()=>{await nominatePerson(selected);setModal('');}}>
+            {nominateBusyId===selected.id?'Proposing...':'Propose for vote'}
+           </button>
+       )}
+       {!viewingSelf&&(!project||!project.members.some(m=>m.id===selected.id))&&(
+        getInviteStateForPerson(selected.id)==='sent'
+         ? <button type="button" className="button invite-sent-btn" onClick={()=>{setModal('');openInvites('sent');}}>View sent invite</button>
+         : getInviteStateForPerson(selected.id)==='received'
+          ? <button type="button" className="button light" onClick={()=>{setModal('');openInvites('received');}}>Respond to invite</button>
+          : <button type="button" className="button" onClick={()=>invitePerson(selected)}>{project?'Invite to team':'Invite to project'}</button>
+       )}
+      </div>
+      {!viewingSelf&&<button className="textbtn report" onClick={showReport}>Report profile</button>}
+     </Modal>
+    );
+   })()}
 
    {modal==='invite'&&selected&&(
     <Modal onClose={()=>setModal('')}>
@@ -4365,11 +4512,15 @@ export default function App(){
      <div className="invite-target-card">
       <span className="person-avatar">{selected.username.slice(0,2).toUpperCase()}</span>
       <div className="invite-target-copy">
-       <b>{selected.username}</b>
-       <small><StarIcon filled size={11}/> {shownRating(selected)} ({ratingSourceLabel(selected)}) · {selected.completedProjects||0} projects</small>
+       <b className="person-name-row">{selected.username} {(isNewcomerProfile(selected)||!shownPublicRating(selected))&&<NewcomerBadge/>}</b>
+       <small>
+        {isNewcomerProfile(selected)||!shownPublicRating(selected)
+         ? `Newcomer · ${selected.completedProjects||0} projects`
+         : <><StarIcon filled size={11}/> {shownPublicRating(selected)} (Teammate avg) · {selected.completedProjects||0} projects</>}
+       </small>
        {selected.skills?.length>0&&(
         <div className="tags">
-         {selected.skills.slice(0,4).map(s=><span className="tag role-star-tag" key={s.role}>{s.role} <StarIcon filled size={10}/> {clampStars(s.selfRating,3)}/5</span>)}
+         {selected.skills.slice(0,4).map(s=><span className="tag role-star-tag" key={s.role}>{s.role}</span>)}
         </div>
        )}
       </div>
@@ -4435,14 +4586,16 @@ export default function App(){
             <span className="person-avatar">{p.username.slice(0,2).toUpperCase()}</span>
             <span className="compose-member-copy">
              <b>{p.username}</b>
-             <small>{(p.skills||[]).slice(0,3).map(s=>`${s.role} ${s.selfRating}★`).join(' · ')||'No roles listed'}</small>
+             <small>{(p.skills||[]).slice(0,3).map(s=>s.role).join(' · ')||'No roles listed'}</small>
             </span>
             <span className="compose-member-right">
              {st==='sent'
               ? <span className="tag">Invited</span>
               : st==='received'
                ? <span className="tag need">Invited you</span>
-               : <span className="invite-mini-rating"><StarIcon filled size={11}/> {shownRating(p)}</span>}
+               : (isNewcomerProfile(p)||!shownPublicRating(p))
+                ? <NewcomerBadge/>
+                : <span className="invite-mini-rating"><StarIcon filled size={11}/> {shownPublicRating(p)}</span>}
             </span>
            </button>
           );
@@ -4460,8 +4613,12 @@ export default function App(){
        <div className="invite-target-card">
         <span className="person-avatar">{selected.username.slice(0,2).toUpperCase()}</span>
         <div className="invite-target-copy">
-         <b>{selected.username}</b>
-         <small><StarIcon filled size={11}/> {shownRating(selected)} ({ratingSourceLabel(selected)}) · {selected.completedProjects||0} projects</small>
+         <b className="person-name-row">{selected.username} {(isNewcomerProfile(selected)||!shownPublicRating(selected))&&<NewcomerBadge/>}</b>
+         <small>
+          {isNewcomerProfile(selected)||!shownPublicRating(selected)
+           ? `Newcomer · ${selected.completedProjects||0} projects`
+           : <><StarIcon filled size={11}/> {shownPublicRating(selected)} (Teammate avg) · {selected.completedProjects||0} projects</>}
+         </small>
         </div>
         <button type="button" className="textbtn" onClick={()=>setSelected(null)}>Change</button>
        </div>
@@ -4597,36 +4754,45 @@ export default function App(){
     </Modal>
    )}
 
-   {modal==='team'&&selectedTeam&&(
-    <Modal onClose={()=>setModal('')}>
-     <div className="profileModalHead">
-      <span className="team-emblem lg">{(selectedTeam.name||'T').slice(0,2).toUpperCase()}</span>
-      <div>
-       <h2>{selectedTeam.name}</h2>
-       <p>
-        {(selectedTeam.teamProfile?.memberCount||selectedTeam.members?.length||0)} members
-        {' · '}★ {selectedTeam.teamProfile?.avgRating>0?selectedTeam.teamProfile.avgRating.toFixed(1):'—'} avg rating
-       </p>
+   {modal==='team'&&selectedTeam&&(()=>{
+    const modalTeamRating=getPublicTeamRating(selectedTeam.teamProfile,selectedTeam.members||[]);
+    return (
+     <Modal onClose={()=>setModal('')}>
+      <div className="profileModalHead">
+       <span className="team-emblem lg">{(selectedTeam.name||'T').slice(0,2).toUpperCase()}</span>
+       <div>
+        <h2>{selectedTeam.name}</h2>
+        <p className="person-name-row">
+         {(selectedTeam.teamProfile?.memberCount||selectedTeam.members?.length||0)} members
+         {' · '}
+         {modalTeamRating.avgRating!==null
+          ? `★ ${modalTeamRating.avgRating.toFixed(1)} avg rating${modalTeamRating.newcomerCount>0?` (${modalTeamRating.newcomerCount} newcomer${modalTeamRating.newcomerCount===1?'':'s'})`:''}`
+          : <NewcomerBadge title="No teammates on this crew have received ratings from 3 projects yet"/>}
+        </p>
+       </div>
       </div>
-     </div>
-     <div className="invite-idea-box" style={{margin:'10px 0 14px'}}>
-      <span className="invite-idea-label">Project idea</span>
-      <p>{selectedTeam.idea}</p>
-     </div>
-     <TeamProfileBreakdown teamProfile={selectedTeam.teamProfile||computeTeamProfile(selectedTeam.members||[])}/>
-     <div className="team-modal-members">
-      <h4>Team members</h4>
-      {(selectedTeam.members||[]).map(m=>(
-       <button type="button" className="member-row" key={m.id} onClick={()=>{setModal('');openProfile(m);}}>
-        <span className="person-avatar">{(m.username||'M').slice(0,2).toUpperCase()}</span>
-        <span className="member-row-copy">
-         <b>{m.username}</b>
-         <small>{(m.skills||[]).map(s=>`${s.role} ${s.selfRating}★`).join(' · ')}</small>
-        </span>
-        <span className="ratingbox">★ {shownRating(m)}</span>
-       </button>
-      ))}
-     </div>
+      <div className="invite-idea-box" style={{margin:'10px 0 14px'}}>
+       <span className="invite-idea-label">Project idea</span>
+       <p>{selectedTeam.idea}</p>
+      </div>
+      <TeamProfileBreakdown teamProfile={selectedTeam.teamProfile||computeTeamProfile(selectedTeam.members||[])}/>
+      <div className="team-modal-members">
+       <h4>Team members</h4>
+       {(selectedTeam.members||[]).map(m=>{
+        const mp=shownPublicRating(m);
+        const mn=isNewcomerProfile(m)||!mp;
+        return (
+         <button type="button" className="member-row" key={m.id} onClick={()=>{setModal('');openProfile(m);}}>
+          <span className="person-avatar">{(m.username||'M').slice(0,2).toUpperCase()}</span>
+          <span className="member-row-copy">
+           <b className="person-name-row">{m.username} {mn&&<NewcomerBadge/>}</b>
+           <small>{(m.skills||[]).map(s=>s.role).join(' · ')}</small>
+          </span>
+          <span className="ratingbox">{mn?'Newcomer':`★ ${mp}`}</span>
+         </button>
+        );
+       })}
+      </div>
      <div className="modalfoot">
       <button type="button" className="button ghost" onClick={()=>setModal('')}>Close</button>
       {!project&&(
@@ -4641,8 +4807,9 @@ export default function App(){
        )
       )}
      </div>
-    </Modal>
-   )}
+     </Modal>
+    );
+   })()}
 
    {modal==='nominate'&&project&&(
     <Modal onClose={()=>setModal('')}>
@@ -4674,12 +4841,14 @@ export default function App(){
          <div className="nominate-copy">
           <div className="nominate-title-row">
            <b>{p.username}</b>
-           <span className="tiny-muted">★ {shownRating(p)} · {p.completedProjects||0} proj</span>
+           {isNewcomerProfile(p)||!shownPublicRating(p)
+            ? <><NewcomerBadge/><span className="tiny-muted">· {p.completedProjects||0} proj</span></>
+            : <span className="tiny-muted">★ {shownPublicRating(p)} · {p.completedProjects||0} proj</span>}
            {!hasConflict&&match?.fillsRequired&&<span className="match-type-badge req">Fills required</span>}
            {!hasConflict&&!match?.fillsRequired&&match?.eligible&&<span className="match-type-badge opt">Fills optional</span>}
           </div>
           {p.skills?.length>0&&(
-           <small className="nominate-skills">{p.skills.slice(0,4).map(s=>`${s.role} ${s.selfRating}★`).join(' · ')}</small>
+           <small className="nominate-skills">{p.skills.slice(0,4).map(s=>s.role).join(' · ')}</small>
           )}
           {hasConflict&&<small className="nominate-conflict">{conflictText}</small>}
          </div>
@@ -4729,7 +4898,7 @@ export default function App(){
  );
 }
 
-function ProfileDetails({person}){
+function ProfileDetails({person,isSelf=false}){
  const skills=normalizeSkills(person.skills);
  const requirements=normalizeRequirements(person.requirements);
  const optionalRequirements=normalizeRequirements(person.optionalRequirements);
@@ -4737,15 +4906,26 @@ function ProfileDetails({person}){
  const hasAnyLookingFor=requirements.length||optionalRequirements.length||prohibitedRoles.length;
  return (
   <div className="profile-modal-block">
-   <h3>Roles &amp; self-assessed ratings</h3>
+   <h3>{isSelf?'Roles & self-assessed ratings (private)':'Roles'}</h3>
+   {isSelf&&(
+    <p className="tiny-muted" style={{margin:'-4px 0 8px'}}>
+     Only you can see your self-assessed role ratings. The server uses them for matching while other users see your role names and a <b>Newcomer</b> tag until you receive ratings from {MIN_RATED_PROJECTS_FOR_PUBLIC_RATING} projects.
+    </p>
+   )}
    {skills.length?(
-    <div className="role-rating-list">
-     {skills.map(s=>(
-      <div className="role-rating-item" key={s.role}>
-       <span>{s.role}</span>
-       <StarBadge value={s.selfRating} suffix={` · ${SKILL_LEVELS[s.selfRating]}`}/>
-      </div>
-     ))}
+    <div className={isSelf?'role-rating-list':'tags'}>
+     {isSelf
+      ? skills.map(s=>(
+         <div className="role-rating-item" key={s.role}>
+          <span>{s.role}</span>
+          {s.selfRating!==null
+           ? <StarBadge value={s.selfRating} suffix={` · ${SKILL_LEVELS[s.selfRating]}`}/>
+           : <span className="tiny-muted">Private</span>}
+         </div>
+        ))
+      : skills.map(s=>(
+         <span className="tag role-star-tag" key={s.role}>{s.role}</span>
+        ))}
     </div>
    ):<p>No roles added yet.</p>}
    <h3>Looking for</h3>

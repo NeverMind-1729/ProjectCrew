@@ -12,7 +12,11 @@ import {
   classifyRatingTargets,
   kickVoteThreshold,
   evaluateKickTally,
-  evaluateCloseVotes
+  evaluateCloseVotes,
+  MIN_RATED_PROJECTS_FOR_PUBLIC_RATING,
+  redactProfileForViewer,
+  redactTeamProfileForViewer,
+  redactTeamMatchForViewer
 } from '../client/src/projectGovernance.js';
 
 const app=express();
@@ -346,7 +350,7 @@ async function cancelAllProjectKickProposals(projectId){
   }
 }
 
-async function enrichKickProposals(projectId,activeMemberIds){
+async function enrichKickProposals(projectId,activeMemberIds,viewerId=null){
   const proposals=await listActiveKickProposals(projectId);
   if(!proposals.length)return [];
   const profileIds=[...new Set(proposals.flatMap(p=>[p.target_id,p.initiated_by]).filter(Boolean))];
@@ -354,11 +358,12 @@ async function enrichKickProposals(projectId,activeMemberIds){
   const byId=new Map(profs.map(p=>[p.id,p]));
   return proposals.map(p=>{
     const tally=evaluateKickTally(p.votesMap,activeMemberIds,p.target_id);
+    const rawTarget=byId.get(p.target_id);
     return {
       id:p.id,
       projectId:p.project_id,
       targetId:p.target_id,
-      targetProfile:byId.get(p.target_id)||{id:p.target_id,username:'Member'},
+      targetProfile:rawTarget?redactProfileForViewer(rawTarget,viewerId):{id:p.target_id,username:'Member',rating:null,isNewcomer:true,ratingVisible:false,skills:[]},
       initiatedBy:p.initiated_by,
       initiatorName:byId.get(p.initiated_by)?.username||'Member',
       reason:p.reason||'',
@@ -463,16 +468,18 @@ async function buildProjectHistoryForUser(userId,onlyProjectIds=null){
     const myRatings=ratingsByProject.get(p.id)||{};
     const pendingRatingCount=classified.ratable.filter(t=>!myRatings[t.id]).length;
     const endedAt=p.completed_at||mine?.leftAt||null;
+    const rawTeamProfile=computeTeamProfile(activeMembers);
+    const redactMember=m=>redactProfileForViewer(m,userId);
     return {
       ...p,
-      members:activeMembers,
-      allMembers,
-      teamProfile:computeTeamProfile(activeMembers),
+      members:activeMembers.map(redactMember),
+      allMembers:allMembers.map(redactMember),
+      teamProfile:redactTeamProfileForViewer(rawTeamProfile,activeMembers),
       myMembership:mine?{joinedAt:mine.joinedAt,leftAt:mine.leftAt,leftReason:mine.leftReason}:null,
       leftMemberIds:allMembers.filter(m=>Boolean(m.leftAt)).map(m=>m.id),
-      ratableMembers:classified.ratable,
-      nonOverlappingMembers:classified.nonOverlapping,
-      stillActiveTogether:classified.stillActiveTogether,
+      ratableMembers:classified.ratable.map(redactMember),
+      nonOverlappingMembers:classified.nonOverlapping.map(redactMember),
+      stillActiveTogether:classified.stillActiveTogether.map(redactMember),
       myRatings,
       pendingRatingCount,
       ratingsComplete:classified.ratable.length>0&&pendingRatingCount===0,
@@ -915,19 +922,93 @@ function computeSkillAverage(skills){
   return Number((total/skills.length).toFixed(2));
 }
 
-function safeProfile(row,skills=[],requirements=[],optionalRequirements=[],prohibitedRoles=[]){
+async function fetchRatedProjectStats(ids){
+  const map=new Map();
+  if(!Array.isArray(ids)||!ids.length)return map;
+  const unique=[...new Set(ids.filter(Boolean))];
+  if(!unique.length)return map;
+  const {data,error}=await supabase
+    .from('project_ratings')
+    .select('rated_id,project_id,score')
+    .in('rated_id',unique);
+  if(error){
+    if(isMissingTableError(error))return map;
+    throw error;
+  }
+  const byUser=new Map();
+  for(const row of data||[]){
+    const score=Number(row.score);
+    if(!Number.isFinite(score)||score<1||score>5)continue;
+    let projMap=byUser.get(row.rated_id);
+    if(!projMap){projMap=new Map();byUser.set(row.rated_id,projMap);}
+    const list=projMap.get(row.project_id)||[];
+    list.push(score);
+    projMap.set(row.project_id,list);
+  }
+  for(const [uid,projMap] of byUser.entries()){
+    const projectAvgs=[...projMap.values()].map(scores=>scores.reduce((a,b)=>a+b,0)/scores.length);
+    const peerAvg=projectAvgs.length
+      ? Number((projectAvgs.reduce((a,b)=>a+b,0)/projectAvgs.length).toFixed(2))
+      : null;
+    map.set(uid,{ratedProjectsCount:projMap.size,peerAvg});
+  }
+  return map;
+}
+
+function redactTeamForViewer(team,viewerId=null){
+  if(!team)return null;
+  const rawMembers=Array.isArray(team.members)?team.members:[];
+  const rawTp=team.teamProfile||computeTeamProfile(rawMembers);
+  return {
+    ...team,
+    members:rawMembers.map(m=>redactProfileForViewer(m,viewerId)),
+    teamProfile:redactTeamProfileForViewer(rawTp,rawMembers)
+  };
+}
+
+function summarizeTeamFit(candidate,teamProfile){
+  if(!candidate||!teamProfile)return null;
+  const match=evaluateTeamMatch(candidate,teamProfile);
+  const hasConflict=
+    match.reason==='team_prohibits_user_role'||
+    match.reason==='user_prohibits_team_required'||
+    match.reason==='user_prohibits_team_offered';
+  const matchedRoles=[
+    ...(match.matchedTeamRequired||[]),
+    ...(match.matchedTeamOptional||[])
+  ].map(x=>x.role);
+  return {
+    eligible:Boolean(match.eligible),
+    reason:match.reason,
+    fillsRequired:Boolean(match.fillsRequired),
+    matchedRoles,
+    hasConflict,
+    conflicts:Array.isArray(match.conflicts)?match.conflicts:[]
+  };
+}
+
+function safeProfile(row,skills=[],requirements=[],optionalRequirements=[],prohibitedRoles=[],ratedStats=null){
   const completedProjects=row.completed_projects||0;
+  const ratedProjectsCount=Number(ratedStats?.ratedProjectsCount||0);
+  const ratingVisible=ratedProjectsCount>=MIN_RATED_PROJECTS_FOR_PUBLIC_RATING;
+  const isNewcomer=!ratingVisible;
   const skillAvg=computeSkillAverage(skills);
   const stored=Number(row.rating);
-  const rating=completedProjects<3
-    ? (skillAvg!==null?skillAvg:(Number.isFinite(stored)&&stored>0?stored:0))
-    : (Number.isFinite(stored)&&stored>0?stored:(skillAvg??0));
+  const peerAvg=ratedStats?.peerAvg!==null&&ratedStats?.peerAvg!==undefined?Number(ratedStats.peerAvg):null;
+  // Server internally treats self-assessed average as the actual rating until rated on 3 distinct projects
+  const rating=ratingVisible
+    ? (peerAvg!==null&&peerAvg>0?peerAvg:(Number.isFinite(stored)&&stored>0?stored:(skillAvg??0)))
+    : (skillAvg!==null?skillAvg:(Number.isFinite(stored)&&stored>0?stored:0));
   return {
     id:row.id,
     username:row.username,
     about:row.about||'',
     rating,
-    ratingSource:completedProjects>=3?'teammates':'self',
+    selfAssessedRating:skillAvg,
+    ratingSource:ratingVisible?'teammates':'self',
+    ratingVisible,
+    isNewcomer,
+    ratedProjectsCount,
     completedProjects,
     profileComplete:row.profile_complete,
     skills,
@@ -954,10 +1035,11 @@ function sanitizeFallbackUsername(authUser){
 }
 
 async function getProfile(id){
-  const [{data:p,error:e},skills,reqRows]=await Promise.all([
+  const [{data:p,error:e},skills,reqRows,ratedMap]=await Promise.all([
     supabase.from('profiles').select('id,username,about,rating,completed_projects,profile_complete').eq('id',id).maybeSingle(),
     fetchSkillsForIds([id]),
-    fetchRequirementsForIds([id])
+    fetchRequirementsForIds([id]),
+    fetchRatedProjectStats([id])
   ]);
   if(e)throw e;
   if(!p)return null;
@@ -967,7 +1049,8 @@ async function getProfile(id){
     skills.map(({role,selfRating})=>({role,selfRating})),
     requirements,
     optionalRequirements,
-    prohibitedRoles
+    prohibitedRoles,
+    ratedMap.get(id)||null
   );
 }
 
@@ -1030,10 +1113,11 @@ async function auth(req,res,next){
 
 async function publicProfiles(ids){
   if(!ids.length)return [];
-  const [p,skills,reqRows]=await Promise.all([
+  const [p,skills,reqRows,ratedMap]=await Promise.all([
     supabase.from('profiles').select('id,username,about,rating,completed_projects,profile_complete').in('id',ids),
     fetchSkillsForIds(ids),
-    fetchRequirementsForIds(ids)
+    fetchRequirementsForIds(ids),
+    fetchRatedProjectStats(ids)
   ]);
   if(p.error)throw p.error;
   return (p.data||[]).map(row=>{
@@ -1043,7 +1127,8 @@ async function publicProfiles(ids){
       skills.filter(x=>x.profile_id===row.id).map(({role,selfRating})=>({role,selfRating})),
       requirements,
       optionalRequirements,
-      prohibitedRoles
+      prohibitedRoles,
+      ratedMap.get(row.id)||null
     );
   });
 }
@@ -1147,24 +1232,20 @@ async function syncTeamSnapshot(projectId){
 }
 
 async function refreshRating(id){
-  const [{data:projects},skills]=await Promise.all([
+  const [{data:projects},skills,ratedMap]=await Promise.all([
     supabase
       .from('project_members')
       .select('project_id,left_at,projects!inner(status)')
       .eq('profile_id',id),
-    fetchSkillsForIds([id])
+    fetchSkillsForIds([id]),
+    fetchRatedProjectStats([id])
   ]);
   const completed=[...(projects||[])].filter(x=>['completed','dissolved'].includes(x.projects.status)||x.left_at!==null).map(x=>x.project_id);
   const skillAvg=computeSkillAverage(skills);
+  const stats=ratedMap.get(id);
   let rating=skillAvg??0;
-  if(completed.length>=3){
-    const {data:r}=await supabase.from('project_ratings').select('project_id,score').eq('rated_id',id).in('project_id',completed);
-    if(r?.length){
-      const buckets=new Map();
-      for(const row of r)buckets.set(row.project_id,[...(buckets.get(row.project_id)||[]),row.score]);
-      const projectAverages=[...buckets.values()].map(scores=>scores.reduce((a,b)=>a+b,0)/scores.length);
-      if(projectAverages.length)rating=projectAverages.reduce((a,b)=>a+b,0)/projectAverages.length;
-    }
+  if(stats&&stats.ratedProjectsCount>=MIN_RATED_PROJECTS_FOR_PUBLIC_RATING&&stats.peerAvg!==null){
+    rating=stats.peerAvg;
   }
   await supabase.from('profiles').update({completed_projects:completed.length,rating:Number(rating.toFixed(2))}).eq('id',id);
 }
@@ -1327,7 +1408,7 @@ app.put('/api/me/profile',auth,asyncRoute(async(req,res)=>{
   const existing=await ensureProfileForAuthUser(req.authUser);
   const skillAvg=computeSkillAverage(skills);
   const profilePatch={about,profile_complete:skills.length>0};
-  if((existing?.completedProjects||0)<3&&skillAvg!==null){
+  if((existing?.ratedProjectsCount||0)<MIN_RATED_PROJECTS_FOR_PUBLIC_RATING&&skillAvg!==null){
     profilePatch.rating=skillAvg;
   }
   const {error}=await supabase.from('profiles').update(profilePatch).eq('id',req.userId);
@@ -1341,6 +1422,28 @@ app.put('/api/me/profile',auth,asyncRoute(async(req,res)=>{
   res.json(ownProfile(await getProfile(req.userId),req.authUser));
 }));
 
+function parseRoleFilterParam(raw){
+  if(!raw)return [];
+  try{
+    const parsed=typeof raw==='string'?JSON.parse(raw):raw;
+    if(!Array.isArray(parsed))return [];
+    return parsed
+      .slice(0,25)
+      .map(item=>({
+        role:String(item?.role||'').trim().slice(0,60),
+        minRating:clampStars(item?.minRating,1)
+      }))
+      .filter(item=>item.role.length>0);
+  }catch{
+    return [];
+  }
+}
+
+function matchedRoleNames(needs,skills){
+  if(!Array.isArray(needs)||!needs.length||!Array.isArray(skills)||!skills.length)return [];
+  return needs.filter(need=>roleMatches(need,skills)).map(need=>need.role);
+}
+
 app.get('/api/people/suggestions',auth,asyncRoute(async(req,res)=>{
   const me=await getProfile(req.userId);
   if(!me?.profileComplete)return fail(res,409,'Finish your profile first.');
@@ -1353,14 +1456,31 @@ app.get('/api/people/suggestions',auth,asyncRoute(async(req,res)=>{
       hasExactNeeds(me.requirements,person.skills)&&
       hasExactNeeds(person.requirements,me.skills)
     )
-    .map(person=>({
-      ...person,
-      matchCount:matchCount(me.requirements,person.skills)+matchCount(person.requirements,me.skills),
-      optionalMatched:matchCount(me.optionalRequirements,person.skills),
-      mutualOptionalCount:matchCount(me.optionalRequirements,person.skills)+matchCount(person.optionalRequirements,me.skills)
-    }));
-  matches.sort((a,b)=>b.mutualOptionalCount-a.mutualOptionalCount||b.rating-a.rating||b.completedProjects-a.completedProjects);
-  res.json(matches);
+    .map(person=>{
+      const reqHits=matchedRoleNames(me.requirements,person.skills);
+      const optHits=matchedRoleNames(me.optionalRequirements,person.skills);
+      return {
+        person,
+        sortRating:Number(person.rating||0),
+        sortCompleted:Number(person.completedProjects||0),
+        coverage:reqHits.length,
+        matchCount:reqHits.length+matchCount(person.requirements,me.skills),
+        optionalMatched:optHits.length,
+        mutualOptionalCount:optHits.length+matchCount(person.optionalRequirements,me.skills),
+        matchedRequiredRoles:reqHits,
+        matchedOptionalRoles:optHits
+      };
+    });
+  matches.sort((a,b)=>b.mutualOptionalCount-a.mutualOptionalCount||b.sortRating-a.sortRating||b.sortCompleted-a.sortCompleted);
+  res.json(matches.map(m=>({
+    ...redactProfileForViewer(m.person,req.userId),
+    coverage:m.coverage,
+    matchCount:m.matchCount,
+    optionalMatched:m.optionalMatched,
+    mutualOptionalCount:m.mutualOptionalCount,
+    matchedRequiredRoles:m.matchedRequiredRoles,
+    matchedOptionalRoles:m.matchedOptionalRoles
+  })));
 }));
 
 app.get('/api/people/search',auth,asyncRoute(async(req,res)=>{
@@ -1369,39 +1489,108 @@ app.get('/api/people/search',auth,asyncRoute(async(req,res)=>{
   const minRating=req.query.minRating!==undefined?clampStars(req.query.minRating,1):1;
   const rawMinProfile=Number(req.query.minProfileRating);
   const minProfileRating=Number.isFinite(rawMinProfile)&&rawMinProfile>0&&rawMinProfile<=5?rawMinProfile:0;
+  const requiredFilters=parseRoleFilterParam(req.query.required);
+  const optionalFilters=parseRoleFilterParam(req.query.optional);
+  const matchAll=req.query.matchAll==='1'||req.query.matchAll==='true';
+  const sortMode=['match','rating','projects','name'].includes(String(req.query.sort||''))
+    ? String(req.query.sort)
+    : 'rating';
+  const wantMeta=req.query.meta==='1'||req.query.meta==='true';
+  const wantTeamFit=req.query.includeTeamFit==='1'||req.query.includeTeamFit==='true';
+
   const rawExclude=req.query.exclude;
-  const excludedRoles=(Array.isArray(rawExclude)?rawExclude:String(rawExclude||'').split(','))
-    .map(r=>String(r||'').trim())
-    .filter(Boolean);
-  let rows=await availableProfiles(req.userId);
-  if(excludedRoles.length){
-    rows=rows.filter(p=>!hasProhibitedRole(excludedRoles,p.skills));
+  let excludedRoles=[];
+  if(typeof rawExclude==='string'&&rawExclude.trim().startsWith('[')){
+    try{
+      const arr=JSON.parse(rawExclude);
+      if(Array.isArray(arr))excludedRoles=arr.slice(0,40).map(r=>String(r||'').trim()).filter(Boolean);
+    }catch{excludedRoles=[];}
+  }else{
+    excludedRoles=(Array.isArray(rawExclude)?rawExclude:String(rawExclude||'').split(','))
+      .slice(0,40)
+      .map(r=>String(r||'').trim())
+      .filter(Boolean);
   }
-  if(role){
-    rows=rows.filter(p=>p.skills.some(s=>
-      s.role.toLowerCase()===role.toLowerCase()&&
-      clampStars(s.selfRating,3)>=minRating
-    ));
+
+  const allAvailable=await availableProfiles(req.userId);
+  let activeTeamProfile=null;
+  if(wantTeamFit){
+    const activeProj=await currentProject(req.userId);
+    if(activeProj?.id){
+      const [team]=await loadActiveTeams([activeProj.id]);
+      activeTeamProfile=team?.teamProfile||null;
+    }
   }
-  if(minProfileRating>0){
-    rows=rows.filter(p=>Number(p.rating||0)>=minProfileRating);
-  }
-  if(q){
-    rows=rows.filter(p=>
+
+  let excludedByProhibited=0;
+  const scored=[];
+  for(const p of allAvailable){
+    const matchesText=!q||
       p.username.toLowerCase().includes(q)||
       (p.about||'').toLowerCase().includes(q)||
-      p.skills.some(s=>s.role.toLowerCase().includes(q))
-    );
+      p.skills.some(s=>s.role.toLowerCase().includes(q))||
+      (p.requirements||[]).some(r=>r.role.toLowerCase().includes(q));
+    if(!matchesText)continue;
+    if(role&&!p.skills.some(s=>s.role.toLowerCase()===role.toLowerCase()&&clampStars(s.selfRating,3)>=minRating)){
+      continue;
+    }
+    if(minProfileRating>0&&Number(p.rating||0)<minProfileRating){
+      continue;
+    }
+    const reqHits=matchedRoleNames(requiredFilters,p.skills);
+    const optHits=matchedRoleNames(optionalFilters,p.skills);
+    if(requiredFilters.length){
+      const passesReq=matchAll?reqHits.length===requiredFilters.length:reqHits.length>0;
+      if(!passesReq)continue;
+    }
+    if(excludedRoles.length&&hasProhibitedRole(excludedRoles,p.skills)){
+      excludedByProhibited+=1;
+      continue;
+    }
+    scored.push({
+      person:p,
+      sortRating:Number(p.rating||0),
+      sortCompleted:Number(p.completedProjects||0),
+      coverage:reqHits.length,
+      optionalMatched:optHits.length,
+      matchedRequiredRoles:reqHits,
+      matchedOptionalRoles:optHits,
+      teamFit:activeTeamProfile?summarizeTeamFit(p,activeTeamProfile):undefined
+    });
   }
-  rows.sort((a,b)=>b.rating-a.rating||b.completedProjects-a.completedProjects);
-  res.json(rows);
+
+  const cmpRating=(a,b)=>b.sortRating-a.sortRating||b.sortCompleted-a.sortCompleted;
+  scored.sort((a,b)=>{
+    if(sortMode==='projects')return b.sortCompleted-a.sortCompleted||cmpRating(a,b)||a.person.username.localeCompare(b.person.username);
+    if(sortMode==='name')return a.person.username.localeCompare(b.person.username);
+    if(sortMode==='match')return (b.coverage-a.coverage)||(b.optionalMatched-a.optionalMatched)||cmpRating(a,b)||a.person.username.localeCompare(b.person.username);
+    return cmpRating(a,b)||a.person.username.localeCompare(b.person.username);
+  });
+
+  const redacted=scored.map(item=>({
+    ...redactProfileForViewer(item.person,req.userId),
+    coverage:item.coverage,
+    optionalMatched:item.optionalMatched,
+    matchedRequiredRoles:item.matchedRequiredRoles,
+    matchedOptionalRoles:item.matchedOptionalRoles,
+    ...(item.teamFit!==undefined?{teamFit:item.teamFit}:{})
+  }));
+
+  if(wantMeta){
+    return res.json({
+      rows:redacted,
+      totalAvailable:allAvailable.length,
+      excludedByProhibited
+    });
+  }
+  res.json(redacted);
 }));
 
-async function enrichInviteRows(rows){
+async function enrichInviteRows(rows,viewerId=null){
   if(!rows?.length)return [];
   const profileIds=[...new Set(rows.flatMap(r=>[r.sender_id,r.recipient_id]).filter(Boolean))];
   const profiles=await publicProfiles(profileIds);
-  const byId=new Map(profiles.map(p=>[p.id,p]));
+  const byId=new Map(profiles.map(p=>[p.id,redactProfileForViewer(p,viewerId)]));
   return rows.map(row=>({
     ...row,
     senderProfile:byId.get(row.sender_id)||null,
@@ -1453,7 +1642,7 @@ app.post('/api/invites',auth,asyncRoute(async(req,res)=>{
     .select()
     .single();
   if(error)throw error;
-  const [enriched]=await enrichInviteRows([data]);
+  const [enriched]=await enrichInviteRows([data],req.userId);
   res.status(201).json(enriched||data);
 }));
 
@@ -1468,7 +1657,7 @@ app.get('/api/invites/sent',auth,asyncRoute(async(req,res)=>{
   if(statusFilter.success)query=query.eq('status',statusFilter.data);
   const {data,error}=await query;
   if(error)throw error;
-  res.json(await enrichInviteRows(data||[]));
+  res.json(await enrichInviteRows(data||[],req.userId));
 }));
 
 app.get('/api/invites',auth,asyncRoute(async(req,res)=>{
@@ -1482,7 +1671,7 @@ app.get('/api/invites',auth,asyncRoute(async(req,res)=>{
   if(statusFilter.success)query=query.eq('status',statusFilter.data);
   const {data,error}=await query;
   if(error)throw error;
-  res.json(await enrichInviteRows(data||[]));
+  res.json(await enrichInviteRows(data||[],req.userId));
 }));
 
 app.delete('/api/invites/:id',auth,asyncRoute(async(req,res)=>{
@@ -1573,7 +1762,8 @@ app.post('/api/invites/:id/respond',auth,asyncRoute(async(req,res)=>{
   const status=choice.data==='accept'?'accepted':choice.data==='pass'?'passed':'chat_only';
   const {error:e}=await supabase.from('invites').update({status,responded_at:new Date().toISOString()}).eq('id',invite.id);
   if(e)throw e;
-  res.json({status,project});
+  const safeProject=project&&Array.isArray(project.members)?redactTeamForViewer(project,req.userId):project;
+  res.json({status,project:safeProject});
 }));
 
 app.post('/api/projects/:id/invites',auth,asyncRoute(async(req,res)=>{
@@ -1607,7 +1797,7 @@ app.post('/api/projects/:id/invites',auth,asyncRoute(async(req,res)=>{
     .select()
     .single();
   if(error)throw error;
-  const [enriched]=await enrichInviteRows([data]);
+  const [enriched]=await enrichInviteRows([data],req.userId);
   res.status(201).json(enriched||data);
 }));
 
@@ -1676,7 +1866,13 @@ app.get('/api/teams/suggestions',auth,asyncRoute(async(req,res)=>{
   }
   suggested.sort(compareTeamSuggestions);
   stats.matchedCount=suggested.length;
-  res.json({teams:suggested,stats});
+  const redactedTeams=suggested.map(item=>({
+    ...item,
+    members:item.members.map(m=>redactProfileForViewer(m,req.userId)),
+    teamProfile:redactTeamProfileForViewer(item.teamProfile,item.members),
+    match:redactTeamMatchForViewer(item.match)
+  }));
+  res.json({teams:redactedTeams,stats});
 }));
 
 app.post('/api/projects/:id/join-requests',auth,asyncRoute(async(req,res)=>{
@@ -1757,14 +1953,15 @@ app.get('/api/projects/current',auth,asyncRoute(async(req,res)=>{
   const activeIds=team.members.map(m=>m.id);
   const [closeVotesMap,kickProposals,historyList]=await Promise.all([
     getCloseVotesMap(p.id).catch(()=>({})),
-    enrichKickProposals(p.id,activeIds).catch(()=>[]),
+    enrichKickProposals(p.id,activeIds,req.userId).catch(()=>[]),
     buildProjectHistoryForUser(req.userId,[p.id]).catch(()=>[])
   ]);
   const hist=historyList[0]||null;
   const closeVote=evaluateCloseVotes(closeVotesMap,activeIds);
+  const safeTeam=redactTeamForViewer(team,req.userId);
   res.json({
-    ...team,
-    allMembers:hist?.allMembers||team.members,
+    ...safeTeam,
+    allMembers:hist?.allMembers||safeTeam.members,
     ratableMembers:hist?.ratableMembers||[],
     nonOverlappingMembers:hist?.nonOverlappingMembers||[],
     myRatings:hist?.myRatings||{},
@@ -1794,9 +1991,21 @@ app.get('/api/projects/:id/join-requests',auth,asyncRoute(async(req,res)=>{
   if(error)throw error;
   const rows=data||[];
   const candidateIds=[...new Set(rows.map(r=>r.candidate_id).filter(Boolean))];
-  const profiles=await publicProfiles(candidateIds);
+  const [profiles,teams]=await Promise.all([
+    publicProfiles(candidateIds),
+    loadActiveTeams([idCheck.data]).catch(()=>[])
+  ]);
+  const teamProfile=teams[0]?.teamProfile||null;
   const byId=new Map(profiles.map(p=>[p.id,p]));
-  res.json(rows.map(r=>({...r,candidateProfile:byId.get(r.candidate_id)||null})));
+  res.json(rows.map(r=>{
+    const raw=byId.get(r.candidate_id)||null;
+    const fit=raw&&teamProfile?summarizeTeamFit(raw,teamProfile):null;
+    return {
+      ...r,
+      candidateProfile:raw?redactProfileForViewer(raw,req.userId):null,
+      teamFit:fit
+    };
+  }));
 }));
 
 app.post('/api/projects/:id/nominate',auth,asyncRoute(async(req,res)=>{
@@ -1868,13 +2077,20 @@ app.post('/api/projects/:id/nominate',auth,asyncRoute(async(req,res)=>{
   );
 
   const result=await evaluateJoinRequestVote(projectId.data,jr.id);
+  const safeResult={
+    ...result,
+    ...(result.candidate?{candidate:redactProfileForViewer(result.candidate,req.userId)}:{}),
+    ...(result.selected?{selected:redactProfileForViewer(result.selected,req.userId)}:{}),
+    ...(result.team?{team:redactTeamForViewer(result.team,req.userId)}:{})
+  };
   res.status(201).json({
     request:{
       ...jr,
-      candidateProfile:result.candidate||null,
+      candidateProfile:safeResult.candidate||safeResult.selected||null,
+      teamFit:summarizeTeamFit(candidate,team.teamProfile),
       votes:Object.entries(result.votes||{}).map(([voter_id,approve])=>({voter_id,approve}))
     },
-    ...result
+    ...safeResult
   });
 }));
 
@@ -1923,7 +2139,13 @@ app.post('/api/projects/:id/join-requests/:requestId/vote',auth,asyncRoute(async
     .upsert({request_id:request.id,voter_id:req.userId,approve:parsed.data.approve},{onConflict:'request_id,voter_id'});
   if(error)throw error;
   const result=await evaluateJoinRequestVote(projectId.data,request.id);
-  res.json({ok:true,...result});
+  res.json({
+    ok:true,
+    ...result,
+    ...(result.candidate?{candidate:redactProfileForViewer(result.candidate,req.userId)}:{}),
+    ...(result.selected?{selected:redactProfileForViewer(result.selected,req.userId)}:{}),
+    ...(result.team?{team:redactTeamForViewer(result.team,req.userId)}:{})
+  });
 }));
 
 app.get('/api/projects/:id/messages',auth,asyncRoute(async(req,res)=>{
@@ -2027,7 +2249,11 @@ app.post('/api/projects/:id/resolve-join-vote',auth,asyncRoute(async(req,res)=>{
   for(const r of ranked.slice(1))await supabase.from('join_requests').update({status:'not_selected'}).eq('id',r.id);
   await supabase.from('project_members').upsert({project_id:projectId.data,profile_id:winner.candidate_id,left_at:null},{onConflict:'project_id,profile_id'});
   const updatedTeam=await syncTeamSnapshot(projectId.data).catch(()=>null);
-  res.json({selected:winner.c,team:updatedTeam});
+  const [winnerProf]=await publicProfiles([winner.candidate_id]);
+  res.json({
+    selected:winnerProf?redactProfileForViewer(winnerProf,req.userId):{id:winner.candidate_id,username:winner.c?.username||'Member',rating:null,isNewcomer:true,ratingVisible:false,skills:[]},
+    team:redactTeamForViewer(updatedTeam,req.userId)
+  });
 }));
 
 app.post('/api/projects/:id/leave',auth,asyncRoute(async(req,res)=>{
@@ -2180,7 +2406,7 @@ app.post('/api/projects/:id/kick-votes',auth,asyncRoute(async(req,res)=>{
     `${initName} started a 3/5 majority vote to remove ${targetName} (1/${threshold.needed} yes votes).`
   );
 
-  const enrichedList=await enrichKickProposals(projectId.data,activeIds);
+  const enrichedList=await enrichKickProposals(projectId.data,activeIds,req.userId);
   const proposal=enrichedList.find(p=>p.id===created.id)||null;
   res.status(201).json({
     outcome:'pending',
@@ -2241,8 +2467,8 @@ app.post('/api/projects/:id/kick-votes/:proposalId/vote',auth,asyncRoute(async(r
     return res.json({
       ok:true,
       outcome:'passed',
-      kicked:targetProf||{id:proposal.target_id,username:targetName},
-      team:updatedTeam,
+      kicked:targetProf?redactProfileForViewer(targetProf,req.userId):{id:proposal.target_id,username:targetName,rating:null,isNewcomer:true,ratingVisible:false,skills:[]},
+      team:redactTeamForViewer(updatedTeam,req.userId),
       closed:reconciled.closed,
       status:reconciled.status,
       tally
@@ -2258,7 +2484,7 @@ app.post('/api/projects/:id/kick-votes/:proposalId/vote',auth,asyncRoute(async(r
     return res.json({
       ok:true,
       outcome:'rejected',
-      target:targetProf||{id:proposal.target_id,username:targetName},
+      target:targetProf?redactProfileForViewer(targetProf,req.userId):{id:proposal.target_id,username:targetName,rating:null,isNewcomer:true,ratingVisible:false,skills:[]},
       tally
     });
   }
