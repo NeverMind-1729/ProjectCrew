@@ -8,7 +8,7 @@ create table if not exists public.profiles (
   password_hash text not null default 'supabase-auth',
   about text not null default '',
   profile_complete boolean not null default false,
-  rating numeric(3,2) not null default 4.20,
+  rating numeric(3,2) not null default 0.00,
   completed_projects integer not null default 0,
   created_at timestamptz not null default now()
 );
@@ -114,11 +114,12 @@ alter table public.join_votes enable row level security;
 alter table public.project_ratings enable row level security;
 alter table public.reports enable row level security;
 
--- Keep a 4.2 baseline until three project participations have ended; then average each ended project's teammate scores.
+-- Initial rating is the average of self-assessed skill ratings until three project participations have ended; then average each ended project's teammate scores.
 create or replace function public.refresh_profile_rating(target uuid)
 returns void language plpgsql security definer set search_path=public as $$
-declare n integer; avg_score numeric;
+declare n integer; avg_score numeric; skill_avg numeric;
 begin
+  select avg(self_rating)::numeric into skill_avg from public.skills where profile_id=target;
   with project_averages as (
     select p.id, avg(r.score)::numeric as project_rating
     from public.projects p
@@ -127,5 +128,8 @@ begin
     where p.status in ('completed','dissolved') or pm.left_at is not null
     group by p.id
   ) select count(*), avg(project_rating) into n,avg_score from project_averages;
-  update public.profiles set completed_projects=n, rating=case when n >= 3 and avg_score is not null then round(avg_score,2) else 4.20 end where id=target;
+  update public.profiles
+  set completed_projects=n,
+      rating=round(coalesce(case when n >= 3 and avg_score is not null then avg_score else skill_avg end, 0), 2)
+  where id=target;
 end $$;

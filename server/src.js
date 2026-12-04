@@ -303,13 +303,26 @@ async function replaceRequirements(profileId,requirements,optionalRequirements=[
   if(fbErr)throw fbErr;
 }
 
+function computeSkillAverage(skills){
+  if(!Array.isArray(skills)||!skills.length)return null;
+  const total=skills.reduce((sum,s)=>sum+clampStars(s.selfRating,3),0);
+  return Number((total/skills.length).toFixed(2));
+}
+
 function safeProfile(row,skills=[],requirements=[],optionalRequirements=[],prohibitedRoles=[]){
+  const completedProjects=row.completed_projects||0;
+  const skillAvg=computeSkillAverage(skills);
+  const stored=Number(row.rating);
+  const rating=completedProjects<3
+    ? (skillAvg!==null?skillAvg:(Number.isFinite(stored)&&stored>0?stored:0))
+    : (Number.isFinite(stored)&&stored>0?stored:(skillAvg??0));
   return {
     id:row.id,
     username:row.username,
     about:row.about||'',
-    rating:Number(row.rating||4.2),
-    completedProjects:row.completed_projects||0,
+    rating,
+    ratingSource:completedProjects>=3?'teammates':'self',
+    completedProjects,
     profileComplete:row.profile_complete,
     skills,
     requirements,
@@ -463,12 +476,16 @@ function matchCount(needs,skills){
 }
 
 async function refreshRating(id){
-  const {data:projects}=await supabase
-    .from('project_members')
-    .select('project_id,left_at,projects!inner(status)')
-    .eq('profile_id',id);
+  const [{data:projects},skills]=await Promise.all([
+    supabase
+      .from('project_members')
+      .select('project_id,left_at,projects!inner(status)')
+      .eq('profile_id',id),
+    fetchSkillsForIds([id])
+  ]);
   const completed=[...(projects||[])].filter(x=>['completed','dissolved'].includes(x.projects.status)||x.left_at!==null).map(x=>x.project_id);
-  let rating=4.2;
+  const skillAvg=computeSkillAverage(skills);
+  let rating=skillAvg??0;
   if(completed.length>=3){
     const {data:r}=await supabase.from('project_ratings').select('project_id,score').eq('rated_id',id).in('project_id',completed);
     if(r?.length){
@@ -636,8 +653,13 @@ app.put('/api/me/profile',auth,asyncRoute(async(req,res)=>{
     parsed.data.optionalRequirements,
     parsed.data.prohibitedRoles
   );
-  await ensureProfileForAuthUser(req.authUser);
-  const {error}=await supabase.from('profiles').update({about,profile_complete:skills.length>0}).eq('id',req.userId);
+  const existing=await ensureProfileForAuthUser(req.authUser);
+  const skillAvg=computeSkillAverage(skills);
+  const profilePatch={about,profile_complete:skills.length>0};
+  if((existing?.completedProjects||0)<3&&skillAvg!==null){
+    profilePatch.rating=skillAvg;
+  }
+  const {error}=await supabase.from('profiles').update(profilePatch).eq('id',req.userId);
   if(error)throw error;
   await replaceSkills(req.userId,skills);
   await replaceRequirements(req.userId,requirements,optionalRequirements,prohibitedRoles);
@@ -667,9 +689,11 @@ app.get('/api/people/suggestions',auth,asyncRoute(async(req,res)=>{
 }));
 
 app.get('/api/people/search',auth,asyncRoute(async(req,res)=>{
-  if(await currentProject(req.userId))return fail(res,409,'Finish or leave your current project before searching.');
+  const q=String(req.query.q||'').trim().slice(0,100).toLowerCase();
   const role=String(req.query.role||'').trim();
   const minRating=req.query.minRating!==undefined?clampStars(req.query.minRating,1):1;
+  const rawMinProfile=Number(req.query.minProfileRating);
+  const minProfileRating=Number.isFinite(rawMinProfile)&&rawMinProfile>0&&rawMinProfile<=5?rawMinProfile:0;
   const rawExclude=req.query.exclude;
   const excludedRoles=(Array.isArray(rawExclude)?rawExclude:String(rawExclude||'').split(','))
     .map(r=>String(r||'').trim())
@@ -684,9 +708,31 @@ app.get('/api/people/search',auth,asyncRoute(async(req,res)=>{
       clampStars(s.selfRating,3)>=minRating
     ));
   }
+  if(minProfileRating>0){
+    rows=rows.filter(p=>Number(p.rating||0)>=minProfileRating);
+  }
+  if(q){
+    rows=rows.filter(p=>
+      p.username.toLowerCase().includes(q)||
+      (p.about||'').toLowerCase().includes(q)||
+      p.skills.some(s=>s.role.toLowerCase().includes(q))
+    );
+  }
   rows.sort((a,b)=>b.rating-a.rating||b.completedProjects-a.completedProjects);
   res.json(rows);
 }));
+
+async function enrichInviteRows(rows){
+  if(!rows?.length)return [];
+  const profileIds=[...new Set(rows.flatMap(r=>[r.sender_id,r.recipient_id]).filter(Boolean))];
+  const profiles=await publicProfiles(profileIds);
+  const byId=new Map(profiles.map(p=>[p.id,p]));
+  return rows.map(row=>({
+    ...row,
+    senderProfile:byId.get(row.sender_id)||null,
+    recipientProfile:byId.get(row.recipient_id)||null
+  }));
+}
 
 app.post('/api/invites',auth,asyncRoute(async(req,res)=>{
   const parsed=z.object({
@@ -695,38 +741,95 @@ app.post('/api/invites',auth,asyncRoute(async(req,res)=>{
     source:z.enum(['suggestion','search','team']),
     projectId:z.string().uuid().optional()
   }).safeParse(req.body);
-  if(!parsed.success)return fail(res,400,'Add a short project idea.');
+  if(!parsed.success)return fail(res,400,'Write a project idea of at least 10 characters.');
   if(parsed.data.recipientId===req.userId)return fail(res,400,'Choose another member.');
-  if(await currentProject(req.userId)&&!parsed.data.projectId)return fail(res,409,'You are already working on a project.');
+
+  const recipient=await getProfile(parsed.data.recipientId);
+  if(!recipient||!recipient.profileComplete)return fail(res,404,'Member profile not found.');
+
+  if(parsed.data.projectId){
+    const {data:memberRow}=await supabase
+      .from('project_members')
+      .select('profile_id')
+      .eq('project_id',parsed.data.projectId)
+      .eq('profile_id',req.userId)
+      .is('left_at',null)
+      .maybeSingle();
+    if(!memberRow)return fail(res,403,'Only current project members can send a team invite.');
+  }else if(await currentProject(req.userId)){
+    return fail(res,409,'You are already working on a project.');
+  }
+
   if(await currentProject(parsed.data.recipientId))return fail(res,409,'That member is already working on a project.');
+
+  let dupQuery=supabase
+    .from('invites')
+    .select('id')
+    .eq('sender_id',req.userId)
+    .eq('recipient_id',parsed.data.recipientId)
+    .eq('status','pending');
+  dupQuery=parsed.data.projectId?dupQuery.eq('project_id',parsed.data.projectId):dupQuery.is('project_id',null);
+  const {data:existing}=await dupQuery.maybeSingle();
+  if(existing)return fail(res,409,'You already have a pending invitation to this member.');
+
   const {data,error}=await supabase
     .from('invites')
-    .insert({sender_id:req.userId,recipient_id:parsed.data.recipientId,idea:parsed.data.idea,source:parsed.data.source,project_id:parsed.data.projectId||null})
+    .insert({sender_id:req.userId,recipient_id:parsed.data.recipientId,idea:parsed.data.idea,source:parsed.data.projectId?'team':parsed.data.source,project_id:parsed.data.projectId||null})
     .select()
     .single();
   if(error)throw error;
-  res.status(201).json(data);
+  const [enriched]=await enrichInviteRows([data]);
+  res.status(201).json(enriched||data);
 }));
 
 app.get('/api/invites/sent',auth,asyncRoute(async(req,res)=>{
-  const {data,error}=await supabase
+  const statusFilter=z.enum(['pending','accepted','chat_only','passed','expired']).safeParse(req.query.status);
+  let query=supabase
     .from('invites')
-    .select('*,recipient:profiles!invites_recipient_id_fkey(id,username,rating,completed_projects)')
+    .select('*')
     .eq('sender_id',req.userId)
-    .order('created_at',{ascending:false});
+    .order('created_at',{ascending:false})
+    .limit(100);
+  if(statusFilter.success)query=query.eq('status',statusFilter.data);
+  const {data,error}=await query;
   if(error)throw error;
-  res.json(data||[]);
+  res.json(await enrichInviteRows(data||[]));
 }));
 
 app.get('/api/invites',auth,asyncRoute(async(req,res)=>{
-  const {data,error}=await supabase
+  const statusFilter=z.enum(['pending','accepted','chat_only','passed','expired']).safeParse(req.query.status);
+  let query=supabase
     .from('invites')
-    .select('*,sender:profiles!invites_sender_id_fkey(id,username,rating,completed_projects)')
+    .select('*')
     .eq('recipient_id',req.userId)
-    .eq('status','pending')
-    .order('created_at',{ascending:false});
+    .order('created_at',{ascending:false})
+    .limit(100);
+  if(statusFilter.success)query=query.eq('status',statusFilter.data);
+  const {data,error}=await query;
   if(error)throw error;
-  res.json(data||[]);
+  res.json(await enrichInviteRows(data||[]));
+}));
+
+app.delete('/api/invites/:id',auth,asyncRoute(async(req,res)=>{
+  const idCheck=z.string().uuid().safeParse(req.params.id);
+  if(!idCheck.success)return fail(res,400,'Invalid invite ID.');
+  const {data:existing,error:findErr}=await supabase
+    .from('invites')
+    .select('id,status')
+    .eq('id',idCheck.data)
+    .eq('sender_id',req.userId)
+    .maybeSingle();
+  if(findErr)throw findErr;
+  if(!existing)return fail(res,404,'Invitation not found.');
+  if(existing.status!=='pending')return fail(res,409,'Only pending invitations can be withdrawn.');
+  const {error:delErr}=await supabase
+    .from('invites')
+    .delete()
+    .eq('id',existing.id)
+    .eq('sender_id',req.userId)
+    .eq('status','pending');
+  if(delErr)throw delErr;
+  res.json({ok:true,id:existing.id});
 }));
 
 app.post('/api/invites/:id/respond',auth,asyncRoute(async(req,res)=>{
@@ -745,6 +848,7 @@ app.post('/api/invites/:id/respond',auth,asyncRoute(async(req,res)=>{
   if(!invite)return fail(res,404,'Invite not found.');
   let project=null;
   if(choice.data==='accept'){
+    if(await currentProject(req.userId))return fail(res,409,'Finish or leave your current project before accepting.');
     if(invite.project_id){
       const {data:jr,error:e}=await supabase
         .from('join_requests')
@@ -754,6 +858,7 @@ app.post('/api/invites/:id/respond',auth,asyncRoute(async(req,res)=>{
       if(e)throw e;
       project={joinRequest:jr};
     }else{
+      if(await currentProject(invite.sender_id))return fail(res,409,'The sender is already working on another project.');
       const {data:p,error:e}=await supabase
         .from('projects')
         .insert({name:`${invite.idea.slice(0,60)}`,idea:invite.idea,created_by:invite.sender_id})
@@ -764,7 +869,7 @@ app.post('/api/invites/:id/respond',auth,asyncRoute(async(req,res)=>{
       project=p;
     }
   }
-  const status=choice.data==='accept'?'accepted':choice.data;
+  const status=choice.data==='accept'?'accepted':choice.data==='pass'?'passed':'chat_only';
   const {error:e}=await supabase.from('invites').update({status,responded_at:new Date().toISOString()}).eq('id',invite.id);
   if(e)throw e;
   res.json({status,project});
@@ -774,7 +879,8 @@ app.post('/api/projects/:id/invites',auth,asyncRoute(async(req,res)=>{
   const idCheck=z.string().uuid().safeParse(req.params.id);
   if(!idCheck.success)return fail(res,400,'Invalid project ID.');
   const parsed=z.object({recipientId:z.string().uuid(),idea:z.string().trim().min(10).max(500)}).safeParse(req.body);
-  if(!parsed.success)return fail(res,400,'Add a short project idea.');
+  if(!parsed.success)return fail(res,400,'Write a project idea of at least 10 characters.');
+  if(parsed.data.recipientId===req.userId)return fail(res,400,'Choose another member.');
   const {data:m}=await supabase
     .from('project_members')
     .select('profile_id')
@@ -783,14 +889,25 @@ app.post('/api/projects/:id/invites',auth,asyncRoute(async(req,res)=>{
     .is('left_at',null)
     .maybeSingle();
   if(!m)return fail(res,403,'Only current project members can invite someone.');
+  const recipient=await getProfile(parsed.data.recipientId);
+  if(!recipient||!recipient.profileComplete)return fail(res,404,'Member profile not found.');
   if(await currentProject(parsed.data.recipientId))return fail(res,409,'That person is already working on a project.');
+  const {data:dup}=await supabase
+    .from('invites')
+    .select('id')
+    .eq('project_id',idCheck.data)
+    .eq('recipient_id',parsed.data.recipientId)
+    .eq('status','pending')
+    .maybeSingle();
+  if(dup)return fail(res,409,'Your project already has a pending invitation to this member.');
   const {data,error}=await supabase
     .from('invites')
     .insert({sender_id:req.userId,recipient_id:parsed.data.recipientId,project_id:idCheck.data,idea:parsed.data.idea,source:'team'})
     .select()
     .single();
   if(error)throw error;
-  res.status(201).json(data);
+  const [enriched]=await enrichInviteRows([data]);
+  res.status(201).json(enriched||data);
 }));
 
 app.get('/api/projects/current',auth,asyncRoute(async(req,res)=>{

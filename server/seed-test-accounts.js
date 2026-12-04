@@ -266,6 +266,12 @@ function clampStars(value, fallback) {
   return Number.isFinite(n) && n >= 1 && n <= 5 ? n : fallback;
 }
 
+function averageSkillRating(skills) {
+  if (!Array.isArray(skills) || !skills.length) return 0;
+  const total = skills.reduce((sum, s) => sum + clampStars(s.selfRating, 3), 0);
+  return Number((total / skills.length).toFixed(2));
+}
+
 // Same mutual-exclusion normalization enforced by server/src.js (prohibited > required > optional)
 function normalizeLookingFor(requirements = [], optionalRequirements = [], prohibitedRoles = []) {
   const prohibitedMap = new Map();
@@ -533,7 +539,7 @@ function generateAccounts({ count, prefix, domain, seed }) {
 
         const looking = normalizeLookingFor(requirements, optionalRequirements, prohibitedRoles);
         const completedProjects = randInt(rng, 0, 10);
-        const rating = completedProjects < 3 ? 4.2 : Number((3.8 + rng() * 1.2).toFixed(1));
+        const rating = completedProjects < 3 ? averageSkillRating(skills) : Number((3.8 + rng() * 1.2).toFixed(1));
 
         return {
           username,
@@ -585,7 +591,7 @@ function generateAccounts({ count, prefix, domain, seed }) {
 
     const looking = normalizeLookingFor(requirements, optionalRequirements, prohibitedRoles);
     const completedProjects = randInt(rng, 0, 12);
-    const rating = completedProjects < 3 ? 4.2 : Number((3.7 + rng() * 1.3).toFixed(1));
+    const rating = completedProjects < 3 ? averageSkillRating(skills) : Number((3.7 + rng() * 1.3).toFixed(1));
 
     accounts.push({
       username,

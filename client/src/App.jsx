@@ -37,17 +37,63 @@ const normalizePerson=p=>p
    }
  : null;
 
+const averageSkillRating=skills=>{
+ const clean=normalizeSkills(skills);
+ if(!clean.length)return null;
+ const sum=clean.reduce((acc,s)=>acc+clampStars(s.selfRating,3),0);
+ return Number((sum/clean.length).toFixed(2));
+};
+
 const SEED=[
- {id:'m1',username:'RileyK',about:'I make character and environment models for small games.',rating:4.6,completedProjects:2,skills:[{role:'3D Model Artist',selfRating:4}],requirements:[{role:'Programmer',minRating:3}],optionalRequirements:[{role:'Sound Designer',minRating:2}],prohibitedRoles:[]},
+ {id:'m1',username:'RileyK',about:'I make character and environment models for small games.',rating:4.0,completedProjects:2,skills:[{role:'3D Model Artist',selfRating:4}],requirements:[{role:'Programmer',minRating:3}],optionalRequirements:[{role:'Sound Designer',minRating:2}],prohibitedRoles:[]},
  {id:'m2',username:'AvaM',about:'Indie developer who enjoys cozy, story-rich games.',rating:4.8,completedProjects:5,skills:[{role:'Programmer',selfRating:5}],requirements:[{role:'2D Artist',minRating:3}],optionalRequirements:[{role:'Story Writer',minRating:2}],prohibitedRoles:['Producer']},
- {id:'m3',username:'NoahP',about:'Sound and music for interactive projects.',rating:4.2,completedProjects:0,skills:[{role:'Sound Designer',selfRating:3}],requirements:[{role:'Programmer',minRating:2}],optionalRequirements:[],prohibitedRoles:[]},
+ {id:'m3',username:'NoahP',about:'Sound and music for interactive projects.',rating:3.0,completedProjects:0,skills:[{role:'Sound Designer',selfRating:3}],requirements:[{role:'Programmer',minRating:2}],optionalRequirements:[],prohibitedRoles:[]},
  {id:'m4',username:'MinaS',about:'I build 2D worlds and simple animations.',rating:4.9,completedProjects:8,skills:[{role:'2D Artist',selfRating:5},{role:'Animator',selfRating:4}],requirements:[{role:'Programmer',minRating:3}],optionalRequirements:[{role:'UI/UX Designer',minRating:2}],prohibitedRoles:[]},
- {id:'m5',username:'TheoB',about:'Game programmer, learning with every project.',rating:4.2,completedProjects:1,skills:[{role:'Programmer',selfRating:3}],requirements:[{role:'3D Model Artist',minRating:2}],optionalRequirements:[{role:'Animator',minRating:1}],prohibitedRoles:['Human Resources']},
+ {id:'m5',username:'TheoB',about:'Game programmer, learning with every project.',rating:3.0,completedProjects:1,skills:[{role:'Programmer',selfRating:3}],requirements:[{role:'3D Model Artist',minRating:2}],optionalRequirements:[{role:'Animator',minRating:1}],prohibitedRoles:['Human Resources']},
  {id:'m6',username:'SanaV',about:'I create props and 3D environments.',rating:4.7,completedProjects:4,skills:[{role:'3D Model Artist',selfRating:4}],requirements:[{role:'Sound Designer',minRating:3}],optionalRequirements:[],prohibitedRoles:[]},
  {id:'m7',username:'LeeJ',about:'Happy to collaborate on community projects.',rating:4.4,completedProjects:3,skills:[{role:'UI/UX Designer',selfRating:4}],requirements:[{role:'Programmer',minRating:3}],optionalRequirements:[{role:'2D Artist',minRating:2}],prohibitedRoles:[]}
 ];
 
-const seedInvites=[{id:'sample-invite',senderId:'m2',sender:'AvaM',idea:'A short cozy puzzle game about a little forest library.',source:'suggestion',status:'pending'}];
+const seedInvites=[{
+ id:'sample-invite',
+ senderId:'m2',
+ sender:'AvaM',
+ recipientId:'demo-user',
+ recipient:'JordanD',
+ idea:'A short cozy puzzle game about a little forest library.',
+ source:'suggestion',
+ status:'pending',
+ createdAt:new Date(Date.now()-1000*60*42).toISOString()
+}];
+
+const INVITE_STATUS_LABELS={
+ pending:'Pending',
+ accepted:'Accepted',
+ chat_only:'Chat first',
+ passed:'Passed',
+ expired:'Expired'
+};
+
+const INVITE_SOURCE_LABELS={
+ suggestion:'Suggestion',
+ search:'Open search',
+ team:'Team invite'
+};
+
+const formatRelativeTime=iso=>{
+ if(!iso)return '';
+ const ts=new Date(iso).getTime();
+ if(!Number.isFinite(ts))return '';
+ const diffSec=Math.max(0,Math.floor((Date.now()-ts)/1000));
+ if(diffSec<60)return 'Just now';
+ const diffMin=Math.floor(diffSec/60);
+ if(diffMin<60)return `${diffMin}m ago`;
+ const diffHr=Math.floor(diffMin/60);
+ if(diffHr<24)return `${diffHr}h ago`;
+ const diffDay=Math.floor(diffHr/24);
+ if(diffDay<7)return `${diffDay}d ago`;
+ return new Date(ts).toLocaleDateString();
+};
 
 const roleFits=(need,skills)=>{
  const found=(skills||[]).find(s=>s.role.toLowerCase()===need.role.toLowerCase());
@@ -60,12 +106,28 @@ const hasProhibited=(prohibitedRoles,skills)=>{
 };
 const exact=(requirements,skills)=>requirements.length>0&&requirements.every(r=>roleFits(r,skills));
 const matches=(requirements,skills)=>requirements.filter(r=>roleFits(r,skills)).length;
-const shownRating=p=>p.completedProjects<3?'4.2':Number(p.rating||4.2).toFixed(1);
+const numericRating=p=>{
+ if(!p)return 0;
+ const completed=Number(p.completedProjects||0);
+ const avg=averageSkillRating(p.skills);
+ const stored=Number(p.rating);
+ if(completed<3){
+  if(avg!==null)return avg;
+  return Number.isFinite(stored)&&stored>0?stored:0;
+ }
+ if(Number.isFinite(stored)&&stored>0)return stored;
+ return avg??0;
+};
+const shownRating=p=>{
+ const n=numericRating(p);
+ return n>0?n.toFixed(1):'—';
+};
+const ratingSourceLabel=p=>(Number(p?.completedProjects||0)>=3?'Teammate avg':'Self-assessed avg');
 const activeProject=(u,projects)=>projects.find(p=>p.status==='active'&&p.members.some(m=>m.id===u.id)&&!(p.leftMemberIds||[]).includes(u.id));
-const byRating=(a,b)=>Number(shownRating(b))-Number(shownRating(a));
+const byRating=(a,b)=>numericRating(b)-numericRating(a)||(b.completedProjects||0)-(a.completedProjects||0);
 const persist=(key,value)=>localStorage.setItem(key,JSON.stringify(value));
 const load=(key,fallback)=>{try{return JSON.parse(localStorage.getItem(key))??fallback}catch{return fallback}};
-const demoUser=()=>({id:'demo-user',username:'JordanD',about:'',rating:4.2,completedProjects:0,skills:[],requirements:[],optionalRequirements:[],prohibitedRoles:[],profileComplete:false});
+const demoUser=()=>({id:'demo-user',username:'JordanD',about:'',rating:0,completedProjects:0,skills:[],requirements:[],optionalRequirements:[],prohibitedRoles:[],profileComplete:false});
 
 function StarIcon({filled,size=18}){
  return (
@@ -453,80 +515,138 @@ function LookingForEditor({
  onOptionalChange,
  onProhibitedChange,
  title='Looking for',
- subtitle='Set required teammate roles, optional nice-to-have roles, and roles you want to exclude.'
+ subtitle='Set required teammate roles, optional nice-to-have roles, and roles you want to exclude.',
+ layout='stack'
 }){
  const reqNames=required.map(r=>r.role);
  const optNames=optional.map(r=>r.role);
  return (
-  <div className="looking-for-group">
-   <div className="looking-for-head">
-    <h3>{title}</h3>
-    <p className="muted">{subtitle}</p>
+  <div className={layout==='grid'?'looking-for-group looking-for-compact':'looking-for-group'}>
+   {title&&(
+    <div className="looking-for-head">
+     <h3>{title}</h3>
+     {subtitle&&<p className="muted">{subtitle}</p>}
+    </div>
+   )}
+   <div className={layout==='grid'?'looking-for-grid':'looking-for-stack'}>
+    <RoleRows
+     compact
+     value={required}
+     onChange={onRequiredChange}
+     blockedRoles={[...optNames,...prohibited]}
+     label="Required roles"
+     hint="Must-have roles and minimum 1–5★ rating."
+     mode="requirement"
+    />
+    <RoleRows
+     compact
+     value={optional}
+     onChange={onOptionalChange}
+     blockedRoles={[...reqNames,...prohibited]}
+     label="Optional roles"
+     hint="Nice-to-have roles (1–5★ min). Boosts rank."
+     mode="requirement"
+    />
+    <ProhibitedRoleRows
+     value={prohibited}
+     onChange={onProhibitedChange}
+     blockedRoles={[...reqNames,...optNames]}
+    />
    </div>
-   <RoleRows
-    compact
-    value={required}
-    onChange={onRequiredChange}
-    blockedRoles={[...optNames,...prohibited]}
-    label="Required roles"
-    hint="Must-have roles and the minimum 1 to 5 star rating required."
-    mode="requirement"
-   />
-   <RoleRows
-    compact
-    value={optional}
-    onChange={onOptionalChange}
-    blockedRoles={[...reqNames,...prohibited]}
-    label="Optional roles"
-    hint="Nice-to-have roles with the same 1 to 5 star minimum rating. Matching these ranks higher."
-    mode="requirement"
-   />
-   <ProhibitedRoleRows
-    value={prohibited}
-    onChange={onProhibitedChange}
-    blockedRoles={[...reqNames,...optNames]}
-   />
   </div>
  );
 }
 
-function PersonCard({person,onOpen,onInvite,matched,total,optionalMatched,optionalTotal}){
+function PersonCard({
+ person,
+ onOpen,
+ onInvite,
+ matched,
+ total,
+ optionalMatched,
+ optionalTotal,
+ highlightRequired=[],
+ highlightOptional=[],
+ inviteState=null,
+ onOpenInvites,
+ isTeamInvite=false
+}){
+ const reqHit=skill=>highlightRequired.some(need=>need.role.toLowerCase()===skill.role.toLowerCase()&&clampStars(skill.selfRating,3)>=clampStars(need.minRating,1));
+ const optHit=skill=>highlightOptional.some(need=>need.role.toLowerCase()===skill.role.toLowerCase()&&clampStars(skill.selfRating,3)>=clampStars(need.minRating,1));
+ const visibleSkills=(person.skills||[]).slice(0,5);
+ const extraSkillCount=Math.max(0,(person.skills||[]).length-visibleSkills.length);
+ const visibleNeeds=(person.requirements||[]).slice(0,3);
+ const extraNeedCount=Math.max(0,(person.requirements||[]).length-visibleNeeds.length);
+ const ratingText=shownRating(person);
  return (
-  <article className="person-card">
-   <button className="person-main" onClick={()=>onOpen(person)}>
+  <article className="person-card polished-card">
+   <button type="button" className="person-main" onClick={()=>onOpen(person)}>
     <span className="person-avatar">{person.username.slice(0,2).toUpperCase()}</span>
     <span className="person-copy">
-     <strong>{person.username}</strong>
-     <small>{person.skills.map(s=>s.role).join('  |  ')}</small>
-     <span className="tags">
-      {person.skills.map(s=>(
-       <i className="tag role-star-tag" key={s.role}>
-        {s.role} <StarIcon filled size={11}/> {clampStars(s.selfRating,3)}/5
-       </i>
-      ))}
+     <span className="person-name-row">
+      <strong>{person.username}</strong>
+      {(person.completedProjects||0)<3&&<span className="rating-origin">Self avg</span>}
      </span>
+     {person.about
+      ? <span className="person-bio">{person.about}</span>
+      : <small>{person.skills.map(s=>s.role).join('  ·  ')||'No description added yet.'}</small>}
     </span>
-    <span className="ratingbox">
-     <b>Rating: {shownRating(person)}</b>
-     <small>{person.completedProjects} projects</small>
+    <span className="ratingbox rating-badge">
+     <b><StarIcon filled size={13}/> {ratingText}</b>
+     <small>{person.completedProjects||0} {(person.completedProjects||0)===1?'project':'projects'}</small>
     </span>
    </button>
+   <div className="card-skills-wrap">
+    <div className="tags">
+     {visibleSkills.map(s=>{
+      const isReq=reqHit(s);
+      const isOpt=!isReq&&optHit(s);
+      return (
+       <span className={`tag role-star-tag${isReq?' tag-req-hit':isOpt?' tag-opt-hit':''}`} key={s.role}>
+        {s.role} <StarIcon filled size={11}/> {clampStars(s.selfRating,3)}/5
+       </span>
+      );
+     })}
+     {extraSkillCount>0&&<span className="tag tag-more">+{extraSkillCount} more</span>}
+    </div>
+    {(visibleNeeds.length>0||(person.prohibitedRoles||[]).length>0)&&(
+     <div className="card-seeking">
+      {visibleNeeds.length>0&&(
+       <span>
+        <b>Needs:</b> {visibleNeeds.map(r=>`${r.role} ${clampStars(r.minRating,1)}★+`).join(', ')}
+        {extraNeedCount>0?` +${extraNeedCount}`:''}
+       </span>
+      )}
+      {(person.prohibitedRoles||[]).length>0&&(
+       <span className="card-prohib-count">
+        Excludes {person.prohibitedRoles.length} {person.prohibitedRoles.length===1?'role':'roles'}
+       </span>
+      )}
+     </div>
+    )}
+   </div>
    {matched!==undefined&&(
     <div className="coverage">
-     Required matched <b>{matched}/{total}</b>
+     <span>Required <b>{matched}/{total}</b></span>
      <span className="coveragebar"><i style={{width:(total?matched/total*100:0)+'%'}}/></span>
      {optionalTotal>0&&<span className="optional-hit">+{optionalMatched||0}/{optionalTotal} optional</span>}
     </div>
    )}
    {matched===undefined&&optionalTotal>0&&(
     <div className="coverage">
-     Optional matched <b>{optionalMatched||0}/{optionalTotal}</b>
+     <span>Optional <b>{optionalMatched||0}/{optionalTotal}</b></span>
      <span className="coveragebar"><i style={{width:(optionalTotal?(optionalMatched||0)/optionalTotal*100:0)+'%'}}/></span>
     </div>
    )}
    <div className="person-foot">
-    <span>Available for a project</span>
-    <button className="button small" onClick={()=>onInvite(person)}>Invite to project</button>
+    <button type="button" className="textbtn" onClick={()=>onOpen(person)}>View profile</button>
+    {inviteState==='sent'?(
+     <button type="button" className="button small invite-sent-btn" onClick={()=>onOpenInvites&&onOpenInvites('sent')}>Invite sent</button>
+    ):inviteState==='received'?(
+     <button type="button" className="button light small" onClick={()=>onOpenInvites&&onOpenInvites('received')}>Respond to invite</button>
+    ):(
+     <button type="button" className="button small" onClick={()=>onInvite(person)}>{isTeamInvite?'Invite to team':'Invite to project'}</button>
+    )}
    </div>
   </article>
  );
@@ -559,8 +679,21 @@ export default function App(){
  const [searchNeeds,setSearchNeeds]=useState([]);
  const [searchOptional,setSearchOptional]=useState([]);
  const [searchProhibited,setSearchProhibited]=useState([]);
- const [filterPeople,setFilterPeople]=useState(null);
- const [browseAll,setBrowseAll]=useState(false);
+ const [searchQuery,setSearchQuery]=useState('');
+ const [searchMinRating,setSearchMinRating]=useState(0);
+ const [searchSort,setSearchSort]=useState('match');
+ const [searchMatchAll,setSearchMatchAll]=useState(false);
+ const [filtersOpen,setFiltersOpen]=useState(true);
+ const [serverAvailable,setServerAvailable]=useState(null);
+ const [searchLoading,setSearchLoading]=useState(false);
+ const [searchError,setSearchError]=useState('');
+ const [inviteTab,setInviteTab]=useState('received');
+ const [inviteFilter,setInviteFilter]=useState('all');
+ const [invitesLoading,setInvitesLoading]=useState(false);
+ const [inviteBusy,setInviteBusy]=useState(false);
+ const [withdrawingId,setWithdrawingId]=useState(null);
+ const [respondingId,setRespondingId]=useState(null);
+ const [composeQuery,setComposeQuery]=useState('');
  const [modal,setModal]=useState('');
  const [selected,setSelected]=useState(null);
  const [idea,setIdea]=useState('');
@@ -573,6 +706,70 @@ export default function App(){
  const [serverSuggestions,setServerSuggestions]=useState(null);
 
  const notify=text=>{setNotice(text);setTimeout(()=>setNotice(''),3500)};
+
+ const mapServerInvite=(raw,currentUser)=>{
+  const senderProfile=raw.senderProfile?normalizePerson(raw.senderProfile):null;
+  const recipientProfile=raw.recipientProfile?normalizePerson(raw.recipientProfile):null;
+  const isSender=raw.sender_id===currentUser?.id;
+  return {
+   id:raw.id,
+   senderId:raw.sender_id,
+   sender:senderProfile?.username||raw.sender?.username||(isSender?currentUser?.username:'Member'),
+   senderProfile,
+   recipientId:raw.recipient_id,
+   recipient:recipientProfile?.username||raw.recipient?.username||(!isSender?currentUser?.username:'Member'),
+   recipientProfile,
+   idea:raw.idea||'',
+   source:raw.source||'search',
+   projectId:raw.project_id||null,
+   status:raw.status||'pending',
+   createdAt:raw.created_at||null,
+   respondedAt:raw.responded_at||null
+  };
+ };
+
+ const loadInvites=async(activeToken=token,activeUser=user,silent=false)=>{
+  if(!activeToken||!activeUser)return;
+  if(!silent)setInvitesLoading(true);
+  try{
+   const [ins,outs]=await Promise.all([
+    api('/invites',{token:activeToken}),
+    api('/invites/sent',{token:activeToken})
+   ]);
+   const merged=new Map();
+   [...(ins||[]),...(outs||[])].forEach(raw=>{
+    const mapped=mapServerInvite(raw,activeUser);
+    merged.set(mapped.id,mapped);
+   });
+   const list=[...merged.values()].sort((a,b)=>new Date(b.createdAt||0).getTime()-new Date(a.createdAt||0).getTime());
+   setInbox(list);
+  }catch(err){
+   if(!silent)notify(err.message||'Could not load invitations.');
+  }finally{
+   if(!silent)setInvitesLoading(false);
+  }
+ };
+
+ const loadAvailablePeople=async(activeToken=token,silent=false)=>{
+  if(!activeToken)return;
+  if(!silent)setSearchLoading(true);
+  setSearchError('');
+  try{
+   const rows=await api('/people/search',{token:activeToken});
+   setServerAvailable((rows||[]).map(normalizePerson));
+  }catch(err){
+   setSearchError(err.message||'Could not load available members.');
+  }finally{
+   if(!silent)setSearchLoading(false);
+  }
+ };
+
+ const openInvites=(tab='received')=>{
+  setInviteTab(tab);
+  setInviteFilter('all');
+  setView('invites');
+  if(token)loadInvites(token,user);
+ };
 
  const openProfileEditor=source=>{
   setDraft({
@@ -596,6 +793,8 @@ export default function App(){
   setInbox([]);
   setProjects([]);
   setThreads([]);
+  setServerAvailable(null);
+  setServerSuggestions(null);
   setDraft({
    about:normalized.about||'',
    skills:normalized.skills||[],
@@ -633,17 +832,12 @@ export default function App(){
  useEffect(()=>{
   if(!token||!user)return;
   let live=true;
-  Promise.all([api('/invites',{token}),api('/invites/sent',{token})]).then(([ins,outs])=>{
-   if(!live)return;
-   const a=(ins||[]).map(i=>({id:i.id,senderId:i.sender_id,sender:i.sender?.username||'Member',recipientId:user.id,recipient:user.username,idea:i.idea,source:i.source,projectId:i.project_id,status:i.status}));
-   const b=(outs||[]).map(i=>({id:i.id,senderId:user.id,sender:user.username,recipientId:i.recipient_id,recipient:i.recipient?.username||'Member',idea:i.idea,source:i.source,projectId:i.project_id,status:i.status}));
-   setInbox([...a,...b]);
-  }).catch(()=>{});
+  loadInvites(token,user,true);
   api('/projects/current',{token}).then(raw=>{
    if(!live||!raw)return;
    const members=(raw.members||[]).map(m=>{
     const profile=m.profiles||{};
-    return {...(people.find(x=>x.id===m.profile_id)||{}),id:m.profile_id,username:profile.username||'Member',rating:Number(profile.rating||4.2),completedProjects:profile.completed_projects||0};
+    return {...(people.find(x=>x.id===m.profile_id)||{}),id:m.profile_id,username:profile.username||'Member',rating:Number(profile.rating||0),completedProjects:profile.completed_projects||0};
    });
    const active={...raw,name:raw.name,idea:raw.idea,status:raw.status,members};
    setProjects(prev=>[active,...prev.filter(x=>x.id!==active.id)]);
@@ -651,7 +845,7 @@ export default function App(){
     if(!live)return;
     setProjects(prev=>prev.map(x=>x.id===active.id?{
      ...x,
-     joinRequests:(rows||[]).map(r=>({id:r.id,person:{id:r.candidate_id,username:r.candidate?.username||'Member',rating:Number(r.candidate?.rating||4.2),completedProjects:r.candidate?.completed_projects||0,skills:[],requirements:[]}})),
+     joinRequests:(rows||[]).map(r=>({id:r.id,person:{id:r.candidate_id,username:r.candidate?.username||'Member',rating:Number(r.candidate?.rating||0),completedProjects:r.candidate?.completed_projects||0,skills:[],requirements:[]}})),
      votes:Object.fromEntries((rows||[]).map(r=>[r.id,Object.fromEntries((r.votes||[]).map(v=>[v.voter_id,v.approve]))]))
     }:x));
    }).catch(()=>{});
@@ -661,6 +855,7 @@ export default function App(){
 
  const project=user?activeProject(user,projects):null;
  const available=people.filter(p=>p.id!==user?.id&&!activeProject(p,projects));
+ const activeAvailablePool=token?(serverAvailable||[]):available;
  const suggestions=useMemo(()=>available
   .filter(p=>
    !hasProhibited(user?.prohibitedRoles,p.skills)&&
@@ -676,26 +871,74 @@ export default function App(){
   }))
   .sort((a,b)=>b.mutualOptionalCount-a.mutualOptionalCount||byRating(a,b)),[available,user]);
 
- const hasSearchFilters=searchNeeds.length>0||searchOptional.length>0||searchProhibited.length>0;
- const searched=useMemo(()=>(token?(filterPeople||[]):available)
-  .filter(p=>!hasProhibited(searchProhibited,p.skills))
-  .map(p=>({
-   ...p,
-   coverage:matches(searchNeeds,p.skills),
-   optionalMatched:matches(searchOptional,p.skills)
-  }))
-  .filter(p=>{
-   if(searchNeeds.length)return p.coverage>0;
-   if(searchOptional.length)return browseAll||p.optionalMatched>0;
-   return browseAll||searchProhibited.length>0;
-  })
-  .sort((a,b)=>
-   (b.coverage-a.coverage)||
-   (b.optionalMatched-a.optionalMatched)||
-   byRating(a,b)
-  ),[token,available,searchNeeds,searchOptional,searchProhibited,filterPeople,browseAll]);
+ const roleFilterCount=searchNeeds.length+searchOptional.length+searchProhibited.length;
+ const hasSearchFilters=roleFilterCount>0||Boolean(searchQuery.trim())||searchMinRating>0;
 
- const personById=id=>id===user?.id?user:people.find(p=>p.id===id);
+ const searchStats=useMemo(()=>{
+  const q=searchQuery.trim().toLowerCase();
+  const base=activeAvailablePool;
+  let excludedByProhibited=0;
+  const rows=[];
+  for(const p of base){
+   const matchesText=!q||
+    p.username.toLowerCase().includes(q)||
+    (p.about||'').toLowerCase().includes(q)||
+    (p.skills||[]).some(s=>s.role.toLowerCase().includes(q))||
+    (p.requirements||[]).some(r=>r.role.toLowerCase().includes(q));
+   if(!matchesText)continue;
+   if(searchMinRating>0&&numericRating(p)<searchMinRating)continue;
+   const coverage=matches(searchNeeds,p.skills);
+   const optionalMatched=matches(searchOptional,p.skills);
+   if(searchNeeds.length){
+    const passesReq=searchMatchAll?coverage===searchNeeds.length:coverage>0;
+    if(!passesReq)continue;
+   }
+   if(hasProhibited(searchProhibited,p.skills)){
+    excludedByProhibited+=1;
+    continue;
+   }
+   rows.push({...p,coverage,optionalMatched});
+  }
+  rows.sort((a,b)=>{
+   if(searchSort==='rating')return byRating(a,b)||a.username.localeCompare(b.username);
+   if(searchSort==='projects')return (b.completedProjects||0)-(a.completedProjects||0)||byRating(a,b);
+   if(searchSort==='name')return a.username.localeCompare(b.username);
+   return (b.coverage-a.coverage)||(b.optionalMatched-a.optionalMatched)||byRating(a,b)||a.username.localeCompare(b.username);
+  });
+  return {rows,totalAvailable:base.length,excludedByProhibited};
+ },[activeAvailablePool,searchQuery,searchMinRating,searchNeeds,searchOptional,searchProhibited,searchMatchAll,searchSort]);
+
+ const searched=searchStats.rows;
+
+ const receivedInvites=useMemo(
+  ()=>inbox.filter(i=>i.recipientId===user?.id).sort((a,b)=>new Date(b.createdAt||0).getTime()-new Date(a.createdAt||0).getTime()),
+  [inbox,user?.id]
+ );
+ const sentInvites=useMemo(
+  ()=>inbox.filter(i=>i.senderId===user?.id).sort((a,b)=>new Date(b.createdAt||0).getTime()-new Date(a.createdAt||0).getTime()),
+  [inbox,user?.id]
+ );
+ const pendingReceivedCount=useMemo(()=>receivedInvites.filter(i=>i.status==='pending').length,[receivedInvites]);
+ const pendingSentCount=useMemo(()=>sentInvites.filter(i=>i.status==='pending').length,[sentInvites]);
+ const acceptedInviteCount=useMemo(()=>inbox.filter(i=>(i.senderId===user?.id||i.recipientId===user?.id)&&i.status==='accepted').length,[inbox,user?.id]);
+ const chatOnlyInviteCount=useMemo(()=>inbox.filter(i=>(i.senderId===user?.id||i.recipientId===user?.id)&&i.status==='chat_only').length,[inbox,user?.id]);
+
+ const getInviteStateForPerson=personId=>{
+  if(!personId||!user)return null;
+  if(sentInvites.some(i=>i.recipientId===personId&&i.status==='pending'))return 'sent';
+  if(receivedInvites.some(i=>i.senderId===personId&&i.status==='pending'))return 'received';
+  return null;
+ };
+
+ const personById=id=>{
+  if(!id)return null;
+  if(id===user?.id)return user;
+  const fromServer=(serverAvailable||[]).find(p=>p.id===id)||(serverSuggestions||[]).find(p=>p.id===id);
+  if(fromServer)return fromServer;
+  const fromInvite=inbox.find(i=>i.senderId===id&&i.senderProfile)?.senderProfile||inbox.find(i=>i.recipientId===id&&i.recipientProfile)?.recipientProfile;
+  if(fromInvite)return fromInvite;
+  return people.find(p=>p.id===id)||null;
+ };
 
  const startDemo=()=>{
   setAuthToken(null);
@@ -755,7 +998,7 @@ export default function App(){
   setRefreshToken(null);
   setExpiresAt(null);
   setServerSuggestions(null);
-  setFilterPeople(null);
+  setServerAvailable(null);
   setPassword('');
   setAuthFeedback(null);
   setAuthMode('login');
@@ -771,7 +1014,8 @@ export default function App(){
   const optionalRequirements=normalizeRequirements(draft.optionalRequirements).filter(r=>!blockedSet.has(r.role.toLowerCase())&&!reqSet.has(r.role.toLowerCase()));
   if(!skills.length)return notify('Add at least one role to your profile.');
   const payload={about:draft.about||'',skills,requirements,optionalRequirements,prohibitedRoles};
-  let updated={...user,...payload,profileComplete:true,rating:user.completedProjects<3?4.2:user.rating};
+  const skillAvg=averageSkillRating(skills)??0;
+  let updated={...user,...payload,profileComplete:true,rating:(user.completedProjects||0)<3?skillAvg:user.rating};
   if(token){
    try{
     updated=normalizePerson(await api('/me/profile',{method:'PUT',token,body:payload}));
@@ -782,7 +1026,9 @@ export default function App(){
   setUser(updated);
   setPeople(prev=>[...prev.filter(p=>p.id!==updated.id),updated]);
   setView('suggestions');
-  notify('Profile saved. New profiles start at Rating: 4.2.');
+  notify((updated.completedProjects||0)<3
+   ? `Profile saved. Starting rating: ${shownRating(updated)} / 5 from your self-assessed roles.`
+   : 'Profile saved.');
  };
 
  useEffect(()=>{
@@ -794,73 +1040,178 @@ export default function App(){
  },[view,token,project]);
 
  useEffect(()=>{
-  if(!token||view!=='search'||project||(!hasSearchFilters&&!browseAll)){setFilterPeople(null);return;}
-  let live=true;
-  const excludeParam=searchProhibited.length?'&exclude='+encodeURIComponent(searchProhibited.join(',')):'';
-  const excludeOnly=searchProhibited.length?'?exclude='+encodeURIComponent(searchProhibited.join(',')):'';
-  const queryRoles=searchNeeds.length?searchNeeds:(browseAll?[]:searchOptional);
-  const tasks=queryRoles.length
-   ? queryRoles.map(r=>api('/people/search?role='+encodeURIComponent(r.role)+'&minRating='+encodeURIComponent(clampStars(r.minRating,1))+excludeParam,{token}))
-   : [api('/people/search'+excludeOnly,{token})];
-  Promise.all(tasks).then(groups=>{
-   if(!live)return;
-   const unique=new Map();
-   groups.flat().map(normalizePerson).forEach(p=>unique.set(p.id,p));
-   setFilterPeople([...unique.values()]);
-  }).catch(()=>setFilterPeople(null));
-  return()=>{live=false};
- },[token,view,searchNeeds,searchOptional,searchProhibited,hasSearchFilters,project,browseAll]);
+  if(token&&(view==='search'||modal==='composeInvite')){
+   loadAvailablePeople(token);
+  }
+ },[token,view,modal]);
+
+ useEffect(()=>{
+  if(token&&view==='invites'&&user){
+   loadInvites(token,user);
+  }
+ },[token,view]);
+
+ const applyProfileFiltersToSearch=()=>{
+  if(!user)return;
+  setSearchNeeds(normalizeRequirements(user.requirements));
+  setSearchOptional(normalizeRequirements(user.optionalRequirements));
+  setSearchProhibited(normalizeProhibited(user.prohibitedRoles));
+  setFiltersOpen(true);
+  notify('Applied your profile Looking for preferences to search.');
+ };
+
+ const resetSearchFilters=()=>{
+  setSearchQuery('');
+  setSearchMinRating(0);
+  setSearchNeeds([]);
+  setSearchOptional([]);
+  setSearchProhibited([]);
+  setSearchMatchAll(false);
+  setSearchSort('match');
+ };
 
  const peopleToSuggest=token?(serverSuggestions||[]):suggestions;
- const openProfile=p=>{setSelected(normalizePerson(p));setModal('person');};
- const invitePerson=p=>{setSelected(normalizePerson(p));setIdea('');setModal('invite');};
+ const openProfile=p=>{if(!p)return;setSelected(normalizePerson(p));setModal('person');};
+ const invitePerson=p=>{
+  if(!p)return;
+  const existingState=getInviteStateForPerson(p.id);
+  if(existingState==='sent'){
+   openInvites('sent');
+   return notify(`You already have a pending invitation to ${p.username}.`);
+  }
+  if(existingState==='received'){
+   openInvites('received');
+   return notify(`${p.username} already invited you — respond right here.`);
+  }
+  setSelected(normalizePerson(p));
+  setIdea('');
+  setModal('invite');
+ };
+
+ const openComposeInvite=()=>{
+  setComposeQuery('');
+  setSelected(null);
+  setIdea('');
+  setModal('composeInvite');
+ };
 
  const sendInvite=async()=>{
-  if(idea.trim().length<10)return notify('Write a short project idea first.');
-  let serverInvite=null;
-  if(token&&selected?.id){
-   try{
-    serverInvite=project
-     ? await api('/projects/'+project.id+'/invites',{method:'POST',token,body:{recipientId:selected.id,idea:idea.trim()}})
-     : await api('/invites',{method:'POST',token,body:{recipientId:selected.id,idea:idea.trim(),source:view==='suggestions'?'suggestion':'search'}});
-   }catch(err){return notify(err.message||'Could not send invite.');}
+  if(!selected?.id)return notify('Choose a member to invite.');
+  const cleanIdea=idea.trim();
+  if(cleanIdea.length<10)return notify('Write a short project idea (at least 10 characters).');
+  if(sentInvites.some(i=>i.recipientId===selected.id&&i.status==='pending')){
+   return notify(`You already have a pending invitation to ${selected.username}.`);
   }
-  const item={id:serverInvite?.id||crypto.randomUUID(),senderId:user.id,sender:user.username,recipientId:selected.id,recipient:selected.username,idea:idea.trim(),source:project?'team':(view==='suggestions'?'suggestion':'search'),projectId:project?.id,status:'pending'};
-  setInbox(prev=>[...prev,item]);
-  setModal('');
-  notify(project?'Team invite sent for a member vote.':'Invite sent. They can accept, pass, or chat first.');
+  setInviteBusy(true);
+  try{
+   let item;
+   if(token){
+    const raw=project
+     ? await api('/projects/'+project.id+'/invites',{method:'POST',token,body:{recipientId:selected.id,idea:cleanIdea}})
+     : await api('/invites',{method:'POST',token,body:{recipientId:selected.id,idea:cleanIdea,source:view==='suggestions'?'suggestion':'search'}});
+    item=mapServerInvite(raw,user);
+    if(!item.recipientProfile)item.recipientProfile=selected;
+    if(!item.recipient||item.recipient==='Member')item.recipient=selected.username;
+   }else{
+    item={
+     id:crypto.randomUUID(),
+     senderId:user.id,
+     sender:user.username,
+     senderProfile:user,
+     recipientId:selected.id,
+     recipient:selected.username,
+     recipientProfile:selected,
+     idea:cleanIdea,
+     source:project?'team':(view==='suggestions'?'suggestion':'search'),
+     projectId:project?.id||null,
+     status:'pending',
+     createdAt:new Date().toISOString()
+    };
+   }
+   setInbox(prev=>[item,...prev.filter(x=>x.id!==item.id)]);
+   setModal('');
+   setIdea('');
+   notify(project
+    ? `Team invite sent to ${selected.username}.`
+    : `Invitation sent to ${selected.username}. Track it in Invitations.`);
+  }catch(err){
+   notify(err.message||'Could not send invitation.');
+  }finally{
+   setInviteBusy(false);
+  }
+ };
+
+ const withdrawInvite=async inv=>{
+  if(!inv||inv.status!=='pending')return;
+  setWithdrawingId(inv.id);
+  try{
+   if(token){
+    await api('/invites/'+inv.id,{method:'DELETE',token});
+   }
+   setInbox(prev=>prev.filter(x=>x.id!==inv.id));
+   notify(`Invitation to ${inv.recipient} withdrawn.`);
+  }catch(err){
+   notify(err.message||'Could not withdraw invitation.');
+  }finally{
+   setWithdrawingId(null);
+  }
  };
 
  const respond=async(inv,choice)=>{
   let serverResult=null;
-  if(token){
-   try{
+  setRespondingId(inv.id);
+  try{
+   if(token){
     serverResult=await api('/invites/'+inv.id+'/respond',{method:'POST',token,body:{choice:choice==='accept'?'accept':choice==='chat'?'chat_only':'pass'}});
-   }catch(err){if(err.status)return notify(err.message);}
+   }
+   const nextStatus=choice==='pass'?'passed':choice==='chat'?'chat_only':'accepted';
+   setInbox(prev=>prev.map(x=>x.id===inv.id?{...x,status:nextStatus,respondedAt:new Date().toISOString()}:x));
+   if(choice==='pass'){notify('Invitation passed.');return;}
+   const partner=inv.senderProfile||personById(inv.senderId)||{id:inv.senderId,username:inv.sender||'Member',rating:0,completedProjects:0,skills:[],requirements:[]};
+   if(choice==='chat'){
+    const existingThread=threads.find(t=>t.kind==='chat-only'&&t.members.some(m=>m.id===partner.id));
+    if(existingThread){
+     setSelectedThread(existingThread.id);
+    }else{
+     const thread={id:crypto.randomUUID(),kind:'chat-only',members:[user,partner],idea:inv.idea,messages:[]};
+     setThreads(prev=>[thread,...prev]);
+     setSelectedThread(thread.id);
+    }
+    setView('messages');
+    notify('Chat opened; no project has started.');
+    return;
+   }
+   if(inv.projectId){
+    const join={id:serverResult?.project?.joinRequest?.id||crypto.randomUUID(),person:user};
+    setProjects(prev=>prev.map(p=>p.id===inv.projectId?{...p,joinRequests:[...(p.joinRequests||[]),join]}:p));
+    notify('You asked to join. Current members will vote.');
+    return;
+   }
+   const p={id:serverResult?.project?.id||crypto.randomUUID(),name:inv.idea.slice(0,42),idea:inv.idea,status:'active',members:[user,partner],createdAt:Date.now()};
+   setProjects(prev=>[p,...prev]);
+   ensureProjectThread(p);
+   setView('project');
+   notify('Invitation accepted. Your project workspace is ready.');
+  }catch(err){
+   notify(err.message||'Could not update invitation.');
+  }finally{
+   setRespondingId(null);
   }
-  setInbox(prev=>prev.map(x=>x.id===inv.id?{...x,status:choice==='pass'?'passed':choice==='chat'?'chat_only':'accepted'}:x));
-  if(choice==='pass'){notify('Invite passed.');return;}
-  const partner=personById(inv.senderId);
-  if(choice==='chat'){
-   const thread={id:crypto.randomUUID(),kind:'chat-only',members:[user,partner].filter(Boolean),idea:inv.idea,messages:[]};
+ };
+
+ const openInviteChat=inv=>{
+  const isSender=inv.senderId===user?.id;
+  const otherId=isSender?inv.recipientId:inv.senderId;
+  const otherProfile=(isSender?inv.recipientProfile:inv.senderProfile)||personById(otherId)||{id:otherId,username:(isSender?inv.recipient:inv.sender)||'Member',rating:0,completedProjects:0,skills:[],requirements:[]};
+  const existingThread=threads.find(t=>t.members.some(m=>m.id===otherId));
+  if(existingThread){
+   setSelectedThread(existingThread.id);
+  }else{
+   const thread={id:crypto.randomUUID(),kind:'chat-only',members:[user,otherProfile],idea:inv.idea,messages:[]};
    setThreads(prev=>[thread,...prev]);
    setSelectedThread(thread.id);
-   setView('messages');
-   notify('Chat opened; no project has started.');
-   return;
   }
-  if(inv.projectId){
-   const join={id:serverResult?.project?.joinRequest?.id||crypto.randomUUID(),person:user};
-   setProjects(prev=>prev.map(p=>p.id===inv.projectId?{...p,joinRequests:[...(p.joinRequests||[]),join]}:p));
-   notify('You asked to join. Current members will vote.');
-   return;
-  }
-  const partnerProfile=partner||{id:inv.senderId,username:inv.sender||'Member',rating:4.2,completedProjects:0,skills:[],requirements:[]};
-  const p={id:serverResult?.project?.id||crypto.randomUUID(),name:inv.idea.slice(0,42),idea:inv.idea,status:'active',members:[user,partnerProfile],createdAt:Date.now()};
-  setProjects(prev=>[p,...prev]);
-  ensureProjectThread(p);
-  setView('project');
-  notify('Invite accepted. Your project workspace is ready.');
+  setView('messages');
  };
 
  const takeOutgoingInvite=async id=>{
@@ -873,7 +1224,7 @@ export default function App(){
     if(raw){
      const members=(raw.members||[]).map(m=>{
       const profile=m.profiles||{};
-      return {...(personById(m.profile_id)||{}),id:m.profile_id,username:profile.username||'Member',rating:Number(profile.rating||4.2),completedProjects:profile.completed_projects||0};
+      return {...(personById(m.profile_id)||{}),id:m.profile_id,username:profile.username||'Member',rating:Number(profile.rating||0),completedProjects:profile.completed_projects||0};
      });
      active={...raw,members};
      setProjects(prev=>[active,...prev.filter(x=>x.id!==active.id)]);
@@ -882,8 +1233,8 @@ export default function App(){
   }
   if(active){ensureProjectThread(active);setView('project');return;}
   if(inv.projectId)return notify('Your teammate request is waiting for a group vote.');
-  const recipient=personById(inv.recipientId);
-  if(!recipient)return notify('This sample member is not available.');
+  const recipient=inv.recipientProfile||personById(inv.recipientId);
+  if(!recipient)return notify('This project is no longer active.');
   const nextProject={id:crypto.randomUUID(),name:inv.idea.slice(0,42),idea:inv.idea,status:'active',members:[user,recipient],createdAt:Date.now()};
   setProjects(prev=>[nextProject,...prev]);
   ensureProjectThread(nextProject);
@@ -934,7 +1285,8 @@ export default function App(){
   const projectAverage=scores.reduce((a,b)=>a+b,0)/scores.length;
   const all=[...(user.projectScores||[]),projectAverage];
   const count=user.completedProjects+1;
-  const updated={...user,completedProjects:count,projectScores:all,rating:count<3?4.2:Number((all.reduce((a,b)=>a+b,0)/all.length).toFixed(2))};
+  const selfAvg=averageSkillRating(user.skills)??numericRating(user);
+  const updated={...user,completedProjects:count,projectScores:all,rating:count<3?selfAvg:Number((all.reduce((a,b)=>a+b,0)/all.length).toFixed(2))};
   if(token){
    for(let i=0;i<targets.length;i++){
     try{await api('/projects/'+ratingProject.id+'/ratings',{method:'POST',token,body:{ratedId:targets[i].id,score:scores[i]}});}catch{}
@@ -945,7 +1297,7 @@ export default function App(){
   setProjects(prev=>prev.map(p=>p.id===ratingProject.id?{...p,ratingsComplete:true,members:p.members.map(m=>m.id===user.id?updated:m)}:p));
   setModal('');
   setView('projects');
-  notify(count<3?'Rating remains 4.2 until three projects are completed.':'Rating updated using feedback from all completed projects.');
+  notify(count<3?`Rating stays at your self-assessed average (${shownRating(updated)}) until three projects are completed.`:'Rating updated using feedback from all completed projects.');
  };
 
  const continueGroup=async old=>{
@@ -1005,7 +1357,32 @@ export default function App(){
   notify('Report submitted. Thanks for helping keep the community respectful.');
  };
 
- const nav=[['suggestions','Suggestions'],['search','Search people'],['project','My project'],['messages','Messages'],['projects','Projects'],['profile','My profile']];
+ const nav=[
+  ['suggestions','Suggestions'],
+  ['search','Search people'],
+  ['invites','Invitations'],
+  ['project','My project'],
+  ['messages','Messages'],
+  ['projects','Projects'],
+  ['profile','My profile']
+ ];
+
+ const draftSkillAvg=averageSkillRating(draft.skills);
+ const activeInviteList=useMemo(()=>{
+  const base=inviteTab==='received'?receivedInvites:sentInvites;
+  return inviteFilter==='all'?base:base.filter(i=>i.status===inviteFilter);
+ },[inviteTab,inviteFilter,receivedInvites,sentInvites]);
+
+ const composeCandidates=useMemo(()=>{
+  const q=composeQuery.trim().toLowerCase();
+  const base=activeAvailablePool.filter(p=>p.id!==user?.id);
+  if(!q)return base.slice(0,25);
+  return base.filter(p=>
+   p.username.toLowerCase().includes(q)||
+   (p.about||'').toLowerCase().includes(q)||
+   (p.skills||[]).some(s=>s.role.toLowerCase().includes(q))
+  ).slice(0,25);
+ },[activeAvailablePool,composeQuery,user?.id]);
 
  if(view==='auth'){
   return (
@@ -1052,6 +1429,7 @@ export default function App(){
        }}
       >
        <span>{title}</span>
+       {key==='invites'&&pendingReceivedCount>0&&<span className="nav-badge" aria-label={`${pendingReceivedCount} pending invitations`}>{pendingReceivedCount}</span>}
       </button>
      ))}
     </nav>
@@ -1103,7 +1481,11 @@ export default function App(){
         About you <span>Optional</span>
         <textarea maxLength={500} value={draft.about} onChange={e=>setDraft(d=>({...d,about:e.target.value}))} placeholder="A few lines about what you enjoy making."/>
        </label>
-       <div className="baseline-note">New profiles start at Rating: 4.2. After three completed projects, your profile rating becomes the average teammate feedback across all your completed projects.</div>
+       <div className="baseline-note">
+        {draftSkillAvg!==null
+         ? <>Starting rating preview: <b>★ {draftSkillAvg.toFixed(1)} / 5</b> — averaged from your {draft.skills.length} self-assessed {draft.skills.length===1?'role':'roles'}. After three completed projects, your rating becomes the average of teammate feedback.</>
+         : <>Your initial profile rating is calculated automatically as the average of your self-assessed skill ratings. After three completed projects, it switches to average teammate feedback.</>}
+       </div>
        <button className="button" onClick={saveProfile}>Save profile</button>
       </section>
      </>
@@ -1117,8 +1499,22 @@ export default function App(){
         <h1>People who need what you do.</h1>
         <p>Suggestions require all listed required roles in both directions, exclude prohibited roles at any skill level, and boost matches with optional roles.</p>
        </div>
-       <button className="button ghost" onClick={()=>openProfileEditor(user)}>Edit profile</button>
+       <div className="actions">
+        <button className="button ghost" onClick={()=>openProfileEditor(user)}>Edit profile</button>
+        <button className="button light" onClick={()=>openInvites('received')}>
+         Invitations{pendingReceivedCount>0?` (${pendingReceivedCount})`:''}
+        </button>
+       </div>
       </div>
+      {pendingReceivedCount>0&&(
+       <div className="invite-banner">
+        <div>
+         <b>{pendingReceivedCount} {pendingReceivedCount===1?'invitation is':'invitations are'} waiting for your reply</b>
+         <span className="muted">Accept to start a project, chat first, or pass.</span>
+        </div>
+        <button className="button small" onClick={()=>openInvites('received')}>Review invitations</button>
+       </div>
+      )}
       <div className="noticebar looking-notice">
        <div className="notice-group">
         <b>Required</b>
@@ -1140,7 +1536,7 @@ export default function App(){
        )}
       </div>
       {project
-       ? <div className="empty"><b>You're already working on a project.</b>You'll appear in suggestions after it ends.</div>
+       ? <div className="empty"><b>You're already working on a project.</b>You'll appear in suggestions after it ends. Use Search people to invite someone to your active team.</div>
        : peopleToSuggest.length
         ? <div className="people-grid">{peopleToSuggest.map(p=>(
            <PersonCard
@@ -1150,34 +1546,15 @@ export default function App(){
             total={user.requirements.length}
             optionalMatched={p.optionalMatched??matches(user.optionalRequirements||[],p.skills)}
             optionalTotal={(user.optionalRequirements||[]).length}
+            highlightRequired={user.requirements}
+            highlightOptional={user.optionalRequirements||[]}
+            inviteState={getInviteStateForPerson(p.id)}
+            onOpenInvites={openInvites}
             onOpen={openProfile}
             onInvite={invitePerson}
            />
           ))}</div>
-        : <div className="empty"><b>No reciprocal matches yet.</b>Open Search to invite an available person even when roles do not match both ways.</div>}
-      <div className="incoming">
-       <div className="sectionhead"><h2>Invites for you</h2><span>{inbox.filter(i=>i.recipientId===user.id&&i.status==='pending').length} waiting</span></div>
-       {inbox.filter(i=>i.recipientId===user.id&&i.status==='pending').map(i=>(
-        <article className="invite-card" key={i.id}>
-         <div><b>{i.sender}</b> sent a project invite<p>{i.idea}</p></div>
-         <div className="actions">
-          <button className="button ghost small" onClick={()=>respond(i,'pass')}>Pass</button>
-          <button className="button light small" onClick={()=>respond(i,'chat')}>Chat first</button>
-          <button className="button small" onClick={()=>respond(i,'accept')}>Accept &amp; start</button>
-         </div>
-        </article>
-       ))}
-      </div>
-      <div className="outgoing">
-       <div className="sectionhead"><h2>Invites you sent</h2><span>Accepted invites start a project chat</span></div>
-       {inbox.filter(i=>i.senderId===user.id).map(i=>(
-        <article className="invite-card" key={i.id}>
-         <div><b>{i.recipient}</b><p>{i.idea}</p></div>
-         <span className="tag">{i.status||'Waiting'}</span>
-         {i.status==='accepted'&&<button className="button small" onClick={()=>takeOutgoingInvite(i.id)}>Open project</button>}
-        </article>
-       ))}
-      </div>
+        : <div className="empty"><b>No reciprocal matches yet.</b><p className="muted">Try Open Search to browse and invite any available member, even when roles don't match both ways.</p><button className="button light small" onClick={()=>setView('search')}>Open Search people</button></div>}
      </>
     )}
 
@@ -1187,44 +1564,392 @@ export default function App(){
        <div>
         <div className="eyebrow">Open search</div>
         <h1>Search available people.</h1>
-        <p>Filter available members by required roles, optional roles, and prohibited roles (excluded at any skill level).</p>
+        <p>Find teammates by name, role, bio, rating, and required, optional, or prohibited skills.</p>
+       </div>
+       <div className="actions">
+        {((user.requirements||[]).length>0||(user.optionalRequirements||[]).length>0||(user.prohibitedRoles||[]).length>0)&&(
+         <button type="button" className="button light small" onClick={applyProfileFiltersToSearch}>Use my profile filters</button>
+        )}
+        {token&&(
+         <button type="button" className="button ghost small" disabled={searchLoading} onClick={()=>loadAvailablePeople(token)}>
+          {searchLoading?'Refreshing...':'Refresh'}
+         </button>
+        )}
        </div>
       </div>
-      <section className="panel search-panel">
-       <LookingForEditor
-        title="Looking for"
-        subtitle="Prohibited roles are always excluded regardless of the member's star rating."
-        required={searchNeeds}
-        optional={searchOptional}
-        prohibited={searchProhibited}
-        onRequiredChange={setSearchNeeds}
-        onOptionalChange={setSearchOptional}
-        onProhibitedChange={setSearchProhibited}
-       />
-       <div className="actions">
-        <button className="button light small" onClick={()=>setBrowseAll(v=>!v)}>{browseAll?'Hide all available people':'Browse all available people'}</button>
-        {hasSearchFilters&&<button className="button ghost small" onClick={()=>{setSearchNeeds([]);setSearchOptional([]);setSearchProhibited([]);}}>Clear filters</button>}
+
+      {project&&(
+       <div className="invite-banner team-mode-banner">
+        <div>
+         <b>Team invite mode · {project.name}</b>
+         <span className="muted">Invitations you send here ask available members to join your current project (majority team vote).</span>
+        </div>
+        <button type="button" className="button ghost small" onClick={()=>setView('project')}>Back to project</button>
        </div>
+      )}
+
+      <section className="panel search-shell">
+       <div className="search-toolbar">
+        <div className="search-input-box">
+         <svg className="role-search-icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="11" cy="11" r="7.5" fill="none" stroke="currentColor" strokeWidth="2"/>
+          <path d="M20 20l-3.8-3.8" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>
+         </svg>
+         <input
+          type="text"
+          className="search-text-input"
+          aria-label="Search people by username, role, or bio"
+          placeholder="Search by username, role, or bio..."
+          value={searchQuery}
+          onChange={e=>setSearchQuery(e.target.value)}
+         />
+         {searchQuery&&(
+          <button type="button" className="role-search-clear" aria-label="Clear search query" onClick={()=>setSearchQuery('')}>×</button>
+         )}
+        </div>
+        <div className="search-controls">
+         <select
+          className="search-select"
+          aria-label="Minimum profile rating"
+          value={searchMinRating}
+          onChange={e=>setSearchMinRating(Number(e.target.value))}
+         >
+          <option value={0}>Any rating</option>
+          <option value={2}>2.0★+ rating</option>
+          <option value={3}>3.0★+ rating</option>
+          <option value={3.5}>3.5★+ rating</option>
+          <option value={4}>4.0★+ rating</option>
+          <option value={4.5}>4.5★+ rating</option>
+         </select>
+         <select
+          className="search-select"
+          aria-label="Sort results"
+          value={searchSort}
+          onChange={e=>setSearchSort(e.target.value)}
+         >
+          <option value="match">Sort: Best match</option>
+          <option value="rating">Sort: Highest rating</option>
+          <option value="projects">Sort: Most projects</option>
+          <option value="name">Sort: Name A–Z</option>
+         </select>
+         <button
+          type="button"
+          className={filtersOpen?'button light small':'button ghost small'}
+          onClick={()=>setFiltersOpen(v=>!v)}
+         >
+          {filtersOpen?'Hide role filters':'Role filters'}{roleFilterCount>0?` (${roleFilterCount})`:''}
+         </button>
+        </div>
+       </div>
+
+       {filtersOpen&&(
+        <div className="search-filters-body">
+         <LookingForEditor
+          layout="grid"
+          title=""
+          subtitle=""
+          required={searchNeeds}
+          optional={searchOptional}
+          prohibited={searchProhibited}
+          onRequiredChange={setSearchNeeds}
+          onOptionalChange={setSearchOptional}
+          onProhibitedChange={setSearchProhibited}
+         />
+         <div className="search-filter-foot">
+          {searchNeeds.length>1?(
+           <div className="match-mode-toggle" role="group" aria-label="Required role matching rule">
+            <button type="button" className={!searchMatchAll?'active':''} onClick={()=>setSearchMatchAll(false)}>Match any required</button>
+            <button type="button" className={searchMatchAll?'active':''} onClick={()=>setSearchMatchAll(true)}>Match all required</button>
+           </div>
+          ):<span className="tiny-muted">Prohibited roles exclude members regardless of their star rating.</span>}
+          {hasSearchFilters&&(
+           <button type="button" className="textbtn" onClick={resetSearchFilters}>Reset all filters</button>
+          )}
+         </div>
+        </div>
+       )}
       </section>
-      {project
-       ? <div className="empty"><b>Search is paused while you're on a project.</b>Finish or dissolve it to search for another project.</div>
-       : searched.length&&(hasSearchFilters||browseAll)
-        ? <>
-           <div className="sectionhead"><h2>Available people</h2><span>{searched.length} results  |  sorted by required, optional, then rating</span></div>
-           <div className="people-grid">{searched.map(p=>(
-            <PersonCard
-             key={p.id}
-             person={p}
-             matched={searchNeeds.length?p.coverage:undefined}
-             total={searchNeeds.length}
-             optionalMatched={p.optionalMatched}
-             optionalTotal={searchOptional.length}
-             onOpen={openProfile}
-             onInvite={invitePerson}
-            />
-           ))}</div>
-          </>
-        : <div className="empty"><b>{hasSearchFilters?'No available matches.':'Choose a role filter or browse all available people.'}</b>Members matching more required and optional roles appear first. Anyone with a prohibited role is excluded regardless of skill level.</div>}
+
+      {hasSearchFilters&&(
+       <div className="active-filters-bar" aria-label="Active search filters">
+        <span className="active-filters-label">Active:</span>
+        {searchQuery.trim()&&(
+         <span className="filter-pill">
+          “{searchQuery.trim()}”
+          <button type="button" aria-label="Remove text filter" onClick={()=>setSearchQuery('')}>×</button>
+         </span>
+        )}
+        {searchMinRating>0&&(
+         <span className="filter-pill">
+          {searchMinRating.toFixed(1)}★+ profile
+          <button type="button" aria-label="Remove minimum rating filter" onClick={()=>setSearchMinRating(0)}>×</button>
+         </span>
+        )}
+        {searchNeeds.map(r=>(
+         <span className="filter-pill need" key={'req-'+r.role}>
+          Req: {r.role} {clampStars(r.minRating,1)}★+
+          <button type="button" aria-label={`Remove required role ${r.role}`} onClick={()=>setSearchNeeds(list=>list.filter(x=>x.role!==r.role))}>×</button>
+         </span>
+        ))}
+        {searchOptional.map(r=>(
+         <span className="filter-pill optional" key={'opt-'+r.role}>
+          Opt: {r.role} {clampStars(r.minRating,1)}★+
+          <button type="button" aria-label={`Remove optional role ${r.role}`} onClick={()=>setSearchOptional(list=>list.filter(x=>x.role!==r.role))}>×</button>
+         </span>
+        ))}
+        {searchProhibited.map(role=>(
+         <span className="filter-pill prohibited" key={'pro-'+role}>
+          Not: {role}
+          <button type="button" aria-label={`Remove prohibited role ${role}`} onClick={()=>setSearchProhibited(list=>list.filter(x=>x!==role))}>×</button>
+         </span>
+        ))}
+        <button type="button" className="textbtn" onClick={resetSearchFilters}>Clear all</button>
+       </div>
+      )}
+
+      {searchError&&<div className="auth-alert error" role="alert">{searchError}</div>}
+
+      <div className="search-results-head">
+       <h2>Available people</h2>
+       <div className="results-meta">
+        <span>
+         {searchLoading&&!searched.length
+          ? 'Loading members...'
+          : `Showing ${searched.length} of ${searchStats.totalAvailable} available`}
+        </span>
+        {searchStats.excludedByProhibited>0&&(
+         <span className="excluded-pill">
+          {searchStats.excludedByProhibited} excluded by prohibited roles
+         </span>
+        )}
+       </div>
+      </div>
+
+      {searchLoading&&!searched.length?(
+       <div className="people-grid">
+        {[1,2,3].map(n=><div className="panel skeleton-card" key={n} aria-hidden="true"/>)}
+       </div>
+      ):searched.length?(
+       <div className="people-grid">
+        {searched.map(p=>(
+         <PersonCard
+          key={p.id}
+          person={p}
+          matched={searchNeeds.length?p.coverage:undefined}
+          total={searchNeeds.length}
+          optionalMatched={p.optionalMatched}
+          optionalTotal={searchOptional.length}
+          highlightRequired={searchNeeds}
+          highlightOptional={searchOptional}
+          inviteState={getInviteStateForPerson(p.id)}
+          onOpenInvites={openInvites}
+          isTeamInvite={Boolean(project)}
+          onOpen={openProfile}
+          onInvite={invitePerson}
+         />
+        ))}
+       </div>
+      ):(
+       <div className="empty">
+        <b>{hasSearchFilters?'No matching members found.':'No available members right now.'}</b>
+        <p className="muted">
+         {searchStats.excludedByProhibited>0
+          ? `${searchStats.excludedByProhibited} otherwise matching ${searchStats.excludedByProhibited===1?'member was':'members were'} hidden because of your prohibited roles.`
+          : hasSearchFilters
+           ? 'Try lowering a minimum star rating, switching to "Match any required", or clearing a filter.'
+           : 'As more people finish their profiles, they will appear here ready to collaborate.'}
+        </p>
+        {hasSearchFilters&&<button type="button" className="button light small" onClick={resetSearchFilters}>Reset all filters</button>}
+       </div>
+      )}
+     </>
+    )}
+
+    {view==='invites'&&(
+     <>
+      <div className="welcome">
+       <div>
+        <div className="eyebrow">Invitations</div>
+        <h1>Manage your invitations.</h1>
+        <p>Send project invitations, review who invited you, track replies, or withdraw pending invites.</p>
+       </div>
+       <div className="actions">
+        {token&&(
+         <button type="button" className="button ghost small" disabled={invitesLoading} onClick={()=>loadInvites(token,user)}>
+          {invitesLoading?'Refreshing...':'Refresh'}
+         </button>
+        )}
+        <button type="button" className="button small" onClick={openComposeInvite}>+ Send invitation</button>
+       </div>
+      </div>
+
+      <div className="invite-stats">
+       <div className="stat-tile">
+        <strong>{pendingReceivedCount}</strong>
+        <span>Incoming pending</span>
+       </div>
+       <div className="stat-tile">
+        <strong>{pendingSentCount}</strong>
+        <span>Sent pending</span>
+       </div>
+       <div className="stat-tile">
+        <strong>{acceptedInviteCount}</strong>
+        <span>Accepted</span>
+       </div>
+       <div className="stat-tile">
+        <strong>{chatOnlyInviteCount}</strong>
+        <span>Chat first</span>
+       </div>
+      </div>
+
+      <div className="invite-controls">
+       <div className="seg-tabs" role="tablist" aria-label="Invitation direction">
+        <button
+         type="button"
+         role="tab"
+         aria-selected={inviteTab==='received'}
+         className={inviteTab==='received'?'active':''}
+         onClick={()=>{setInviteTab('received');setInviteFilter('all');}}
+        >
+         Received ({receivedInvites.length})
+         {pendingReceivedCount>0&&<em className="tab-dot">{pendingReceivedCount}</em>}
+        </button>
+        <button
+         type="button"
+         role="tab"
+         aria-selected={inviteTab==='sent'}
+         className={inviteTab==='sent'?'active':''}
+         onClick={()=>{setInviteTab('sent');setInviteFilter('all');}}
+        >
+         Sent ({sentInvites.length})
+        </button>
+       </div>
+       <div className="status-filters" role="group" aria-label="Filter by status">
+        {[['all','All'],['pending','Pending'],['accepted','Accepted'],['chat_only','Chat first'],['passed','Passed']].map(([key,label])=>(
+         <button
+          key={key}
+          type="button"
+          className={inviteFilter===key?'status-chip active':'status-chip'}
+          onClick={()=>setInviteFilter(key)}
+         >
+          {label}
+         </button>
+        ))}
+       </div>
+      </div>
+
+      {invitesLoading&&!activeInviteList.length?(
+       <div className="empty"><b>Loading invitations...</b></div>
+      ):activeInviteList.length?(
+       <div className="invite-list">
+        {activeInviteList.map(inv=>{
+         const isReceived=inviteTab==='received';
+         const otherName=isReceived?inv.sender:inv.recipient;
+         const otherId=isReceived?inv.senderId:inv.recipientId;
+         const otherProfile=(isReceived?inv.senderProfile:inv.recipientProfile)||personById(otherId);
+         const isPending=inv.status==='pending';
+         const statusLabel=INVITE_STATUS_LABELS[inv.status]||inv.status;
+         const sourceLabel=INVITE_SOURCE_LABELS[inv.source]||'Direct';
+         return (
+          <article className={`panel invite-row-card status-${inv.status}`} key={inv.id}>
+           <div className="invite-row-top">
+            <button
+             type="button"
+             className="invite-person-btn"
+             disabled={!otherProfile}
+             onClick={()=>otherProfile&&openProfile(otherProfile)}
+            >
+             <span className="person-avatar">{(otherName||'M').slice(0,2).toUpperCase()}</span>
+             <span>
+              <span className="invite-person-name">
+               <b>{otherName||'Member'}</b>
+               {otherProfile&&<span className="invite-mini-rating"><StarIcon filled size={11}/> {shownRating(otherProfile)} · {otherProfile.completedProjects||0} proj</span>}
+              </span>
+              <span className="invite-meta-line">
+               {isReceived?'Invited you':'You invited'} · {sourceLabel}
+               {inv.createdAt?` · ${formatRelativeTime(inv.createdAt)}`:''}
+              </span>
+             </span>
+            </button>
+            <span className={`invite-status-badge status-${inv.status}`}>{statusLabel}</span>
+           </div>
+
+           {otherProfile?.skills?.length>0&&(
+            <div className="tags invite-skill-tags">
+             {otherProfile.skills.slice(0,4).map(s=>(
+              <span className="tag role-star-tag" key={s.role}>
+               {s.role} <StarIcon filled size={10}/> {clampStars(s.selfRating,3)}/5
+              </span>
+             ))}
+             {otherProfile.skills.length>4&&<span className="tag tag-more">+{otherProfile.skills.length-4}</span>}
+            </div>
+           )}
+
+           <div className="invite-idea-box">
+            <span className="invite-idea-label">Project idea</span>
+            <p>{inv.idea}</p>
+           </div>
+
+           <div className="invite-row-foot">
+            {otherProfile
+             ? <button type="button" className="textbtn" onClick={()=>openProfile(otherProfile)}>View full profile</button>
+             : <span className="tiny-muted">{inv.projectId?'Team invite':'1-on-1 project invite'}</span>}
+            <div className="actions">
+             {isReceived&&isPending&&(
+              <>
+               <button type="button" className="button ghost small" disabled={respondingId===inv.id} onClick={()=>respond(inv,'pass')}>Pass</button>
+               <button type="button" className="button light small" disabled={respondingId===inv.id} onClick={()=>respond(inv,'chat')}>Chat first</button>
+               <button type="button" className="button small" disabled={respondingId===inv.id} onClick={()=>respond(inv,'accept')}>
+                {respondingId===inv.id?'Saving...':(inv.projectId?'Request to join':'Accept & start')}
+               </button>
+              </>
+             )}
+             {!isReceived&&isPending&&(
+              <button
+               type="button"
+               className="button ghost small"
+               disabled={withdrawingId===inv.id}
+               onClick={()=>withdrawInvite(inv)}
+              >
+               {withdrawingId===inv.id?'Withdrawing...':'Withdraw invite'}
+              </button>
+             )}
+             {inv.status==='accepted'&&(
+              <button type="button" className="button small" onClick={()=>takeOutgoingInvite(inv.id)}>Open project</button>
+             )}
+             {inv.status==='chat_only'&&(
+              <button type="button" className="button light small" onClick={()=>openInviteChat(inv)}>Open chat</button>
+             )}
+            </div>
+           </div>
+          </article>
+         );
+        })}
+       </div>
+      ):(
+       <div className="empty">
+        <b>
+         {inviteFilter!=='all'
+          ? `No ${INVITE_STATUS_LABELS[inviteFilter]?.toLowerCase()||inviteFilter} invitations.`
+          : inviteTab==='received'
+           ? 'No received invitations yet.'
+           : 'You haven’t sent any invitations yet.'}
+        </b>
+        <p className="muted">
+         {inviteTab==='received'
+          ? 'Keep your profile roles and Looking for preferences sharp so teammates can find and invite you.'
+          : 'Browse available teammates in Search people or click Send invitation to pitch an idea directly.'}
+        </p>
+        <div className="actions center-actions">
+         {inviteFilter!=='all'
+          ? <button type="button" className="button light small" onClick={()=>setInviteFilter('all')}>Show all</button>
+          : <>
+             <button type="button" className="button light small" onClick={()=>setView('search')}>Search people</button>
+             <button type="button" className="button small" onClick={openComposeInvite}>+ Send invitation</button>
+            </>}
+        </div>
+       </div>
+      )}
      </>
     )}
 
@@ -1339,7 +2064,7 @@ export default function App(){
          </article>
         ))}
        </div>
-      ):<div className="empty"><b>No project history yet.</b>Your new member rating is 4.2.</div>}
+      ):<div className="empty"><b>No project history yet.</b>Your current rating ({shownRating(user)}) is the average of your self-assessed roles.</div>}
      </>
     )}
 
@@ -1349,7 +2074,7 @@ export default function App(){
        <div>
         <div className="eyebrow">Your profile</div>
         <h1>{user.username}</h1>
-        <p>Rating: {shownRating(user)} rating  |  {user.completedProjects} completed projects</p>
+        <p>Rating: {shownRating(user)} ({ratingSourceLabel(user)})  |  {user.completedProjects} completed projects</p>
         {token&&user.email&&<p className="private-email">Private email: <b>{user.email}</b></p>}
        </div>
        <button className="button" onClick={()=>openProfileEditor(user)}>Edit profile</button>
@@ -1365,34 +2090,157 @@ export default function App(){
       <span className="avatar">{selected.username.slice(0,2).toUpperCase()}</span>
       <div>
        <h2>{selected.username}</h2>
-       <p>Rating: {shownRating(selected)} rating  |  {selected.completedProjects} completed projects</p>
+       <p>Rating: {shownRating(selected)} ({ratingSourceLabel(selected)})  |  {selected.completedProjects||0} completed projects</p>
       </div>
      </div>
      <ProfileDetails person={selected}/>
      <div className="profileFacts">
-      <div><strong>Rating: {shownRating(selected)}</strong><span>Rating</span></div>
-      <div><strong>{selected.completedProjects}</strong><span>Projects completed</span></div>
+      <div><strong>★ {shownRating(selected)}</strong><span>{ratingSourceLabel(selected)}</span></div>
+      <div><strong>{selected.completedProjects||0}</strong><span>Projects completed</span></div>
      </div>
      <div className="modalfoot">
       <button className="button ghost" onClick={()=>setModal('')}>Close</button>
-      <button className="button" onClick={()=>invitePerson(selected)}>Invite to project</button>
+      {selected.id!==user.id&&(
+       getInviteStateForPerson(selected.id)==='sent'
+        ? <button className="button invite-sent-btn" onClick={()=>{setModal('');openInvites('sent');}}>View sent invite</button>
+        : getInviteStateForPerson(selected.id)==='received'
+         ? <button className="button light" onClick={()=>{setModal('');openInvites('received');}}>Respond to invite</button>
+         : <button className="button" onClick={()=>invitePerson(selected)}>{project?'Invite to team':'Invite to project'}</button>
+      )}
      </div>
-     <button className="textbtn report" onClick={showReport}>Report profile</button>
+     {selected.id!==user.id&&<button className="textbtn report" onClick={showReport}>Report profile</button>}
     </Modal>
    )}
 
    {modal==='invite'&&selected&&(
     <Modal onClose={()=>setModal('')}>
-     <h2>Invite {selected.username}</h2>
-     <p>Describe the project. They can accept, pass, or choose to chat first.</p>
+     <h2>{project?`Invite ${selected.username} to ${project.name}`:`Invite ${selected.username}`}</h2>
+     <p className="muted">Share your project idea and what you'd love to build together. They can accept, chat first, or pass.</p>
+     <div className="invite-target-card">
+      <span className="person-avatar">{selected.username.slice(0,2).toUpperCase()}</span>
+      <div className="invite-target-copy">
+       <b>{selected.username}</b>
+       <small><StarIcon filled size={11}/> {shownRating(selected)} ({ratingSourceLabel(selected)}) · {selected.completedProjects||0} projects</small>
+       {selected.skills?.length>0&&(
+        <div className="tags">
+         {selected.skills.slice(0,4).map(s=><span className="tag role-star-tag" key={s.role}>{s.role} <StarIcon filled size={10}/> {clampStars(s.selfRating,3)}/5</span>)}
+        </div>
+       )}
+      </div>
+     </div>
      <label className="about-label">
       Project idea
-      <textarea maxLength={500} value={idea} onChange={e=>setIdea(e.target.value)} placeholder="What would you like to make together?"/>
+      <textarea
+       maxLength={500}
+       rows={4}
+       value={idea}
+       onChange={e=>setIdea(e.target.value)}
+       placeholder={project
+        ? 'Explain how their role fits into the active team and what you are building next...'
+        : 'Example: A 4-week cozy web puzzle game — I will handle programming and would love your help on visuals.'}
+      />
+      <span className={idea.trim().length>=10?'char-hint ok':'char-hint'}>
+       {idea.trim().length<10?`${10-idea.trim().length} more characters needed · `:''}{idea.length} / 500
+      </span>
      </label>
      <div className="modalfoot">
-      <button className="button ghost" onClick={()=>setModal('')}>Cancel</button>
-      <button className="button" onClick={sendInvite}>Send invite</button>
+      <button type="button" className="button ghost" onClick={()=>setModal('')}>Cancel</button>
+      <button type="button" className="button" disabled={inviteBusy||idea.trim().length<10} onClick={sendInvite}>
+       {inviteBusy?'Sending...':(project?'Send team invite':'Send invitation')}
+      </button>
      </div>
+    </Modal>
+   )}
+
+   {modal==='composeInvite'&&(
+    <Modal onClose={()=>setModal('')}>
+     <h2>Send a new invitation</h2>
+     <p className="muted">Pick an available member and write a short pitch for your project.</p>
+     {!selected?(
+      <>
+       <div className="search-input-box compose-search">
+        <svg className="role-search-icon" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
+         <circle cx="11" cy="11" r="7.5" fill="none" stroke="currentColor" strokeWidth="2"/>
+         <path d="M20 20l-3.8-3.8" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>
+        </svg>
+        <input
+         type="text"
+         className="search-text-input"
+         placeholder="Search available members by name or role..."
+         value={composeQuery}
+         onChange={e=>setComposeQuery(e.target.value)}
+         autoFocus
+        />
+       </div>
+       <div className="compose-list">
+        {searchLoading&&!composeCandidates.length?(
+         <div className="tiny-muted compose-empty">Loading available members...</div>
+        ):composeCandidates.length?(
+         composeCandidates.map(p=>{
+          const st=getInviteStateForPerson(p.id);
+          return (
+           <button
+            type="button"
+            className="compose-member-row"
+            key={p.id}
+            disabled={st==='sent'||st==='received'}
+            onClick={()=>setSelected(p)}
+           >
+            <span className="person-avatar">{p.username.slice(0,2).toUpperCase()}</span>
+            <span className="compose-member-copy">
+             <b>{p.username}</b>
+             <small>{(p.skills||[]).slice(0,3).map(s=>`${s.role} ${s.selfRating}★`).join(' · ')||'No roles listed'}</small>
+            </span>
+            <span className="compose-member-right">
+             {st==='sent'
+              ? <span className="tag">Invited</span>
+              : st==='received'
+               ? <span className="tag need">Invited you</span>
+               : <span className="invite-mini-rating"><StarIcon filled size={11}/> {shownRating(p)}</span>}
+            </span>
+           </button>
+          );
+         })
+        ):(
+         <div className="tiny-muted compose-empty">No matching available members found.</div>
+        )}
+       </div>
+       <div className="modalfoot">
+        <button type="button" className="button ghost" onClick={()=>setModal('')}>Close</button>
+       </div>
+      </>
+     ):(
+      <>
+       <div className="invite-target-card">
+        <span className="person-avatar">{selected.username.slice(0,2).toUpperCase()}</span>
+        <div className="invite-target-copy">
+         <b>{selected.username}</b>
+         <small><StarIcon filled size={11}/> {shownRating(selected)} ({ratingSourceLabel(selected)}) · {selected.completedProjects||0} projects</small>
+        </div>
+        <button type="button" className="textbtn" onClick={()=>setSelected(null)}>Change</button>
+       </div>
+       <label className="about-label">
+        Project idea
+        <textarea
+         maxLength={500}
+         rows={4}
+         value={idea}
+         onChange={e=>setIdea(e.target.value)}
+         placeholder="Describe what you want to build and why you'd like to team up..."
+         autoFocus
+        />
+        <span className={idea.trim().length>=10?'char-hint ok':'char-hint'}>
+         {idea.trim().length<10?`${10-idea.trim().length} more characters needed · `:''}{idea.length} / 500
+        </span>
+       </label>
+       <div className="modalfoot">
+        <button type="button" className="button ghost" onClick={()=>setSelected(null)}>Back</button>
+        <button type="button" className="button" disabled={inviteBusy||idea.trim().length<10} onClick={sendInvite}>
+         {inviteBusy?'Sending...':(project?'Send team invite':'Send invitation')}
+        </button>
+       </div>
+      </>
+     )}
     </Modal>
    )}
 
