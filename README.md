@@ -1,31 +1,48 @@
-# ProjectCrew — Setup & Autonomous Build Guide (Temporary README)
+# ProjectCrew full-stack starter
 
-Hello!
-This repository currently holds the **AI Blueprint & Autonomous Developer Pipeline** for **ProjectCrew** (our team-matching web app). 
+A React + Node.js + Supabase starter based on the ProjectCrew workflow. The frontend has an interactive demo mode so you can explore it before connecting a Supabase project. The Node API contains the JWT, Argon2id, profile, match, invite, team vote, project completion, and rating routes.
 
-Instead of coding everything manually from scratch or having the AI to work for us, these 10 files act as an instruction manual and automated workflow for **Antigravity IDE**. When we open this repo in Antigravity on your laptop, the AI will read these files and build the entire app—following our exact architecture, database schema, matching rules, and security checks.
+## Run the demo
 
----
+1. Install Node.js LTS.
+2. Open a terminal in this folder.
+3. Run `npm install`.
+4. Run `npm run dev` and open the Vite address shown in the terminal.
+5. Choose **Try the interactive demo**. The demo stores example profiles and projects in this browser only.
 
-## 1. What Each File in This Repo Does
+## Connect Supabase and the API
 
-### Security & Environment Setup
-* **`.gitignore`** — Our safety shield. It tells Git to **never** upload `.env`, API keys, passwords, or `node_modules` to GitHub. This prevents accidental key leaks or unauthorized usage.
-* **`.env.example`** — A safe placeholder template showing the exact names of the secret keys we need (Supabase URL, Supabase keys, and JWT secret). There are **no real secrets** inside this file.
+1. Create a Supabase project.
+2. In Supabase SQL Editor, run `supabase/schema.sql`.
+3. Copy `server/.env.example` to `server/.env`.
+4. Fill in `SUPABASE_URL`, the server-only `SUPABASE_SERVICE_ROLE_KEY`, and a long random `JWT_SECRET`.
+5. Run `npm install` from the project root, then `npm run dev`.
+6. Create an account from the app. The API uses Argon2id to hash passwords and returns a short-lived JWT for Bearer authentication. JWTs are kept in React memory and are not written to local storage.
 
-### The AI Team & Rules (`.agents/`)
-* **`.agents/agents.md`** — The master rulebook for Antigravity. It locks in our exact tech stack (**React.js**, **Node.js**, **Supabase PostgreSQL**, **Argon2id + JWT auth**, and **End-to-End Encrypted chat**) and assigns 4 specialized AI roles (Database Architect, Matching Engineer, Frontend/Crypto Engineer, and QA Auditor) so the AI never breaks our core rules.
+Keep the Supabase service-role key and JWT secret in `server/.env` only. Never add either to the React client or commit `.env` files. Configure HTTPS, backups, rate limits, email recovery, moderation, and stricter Supabase policies before launching for real users.
 
-### Automated Slash Commands (`.agents/workflows/`)
-* **`.agents/workflows/build-projectcrew.md`** — Gives us the **`/build-projectcrew`** command inside Antigravity. Running it triggers a 4-stage build pipeline that creates the backend, database SQL, frontend, and automated tests in order.
-* **`.agents/workflows/add-feature.md`** — Gives us the **`/add-feature`** command for later. Whenever we want to add a new feature or update the app, this command safely adds it without breaking existing features.
+## Included behavior
 
-### Specialized AI Skills (`.agents/skills/`)
-* **`.agents/skills/db-auth-architect/SKILL.md`** — Teaches the AI how to generate our 12 PostgreSQL tables, Supabase Row Level Security (RLS) policies, Argon2id password hashing, and secure JWT login middleware.
-* **`.agents/skills/matching-lifecycle-engine/SKILL.md`** — Teaches the AI our core ProjectCrew logic: matching users based on **Required**, **Optional**, and **Prohibited** roles (where prohibited roles always block a match), explainable team rankings, unanimous acceptance before chat unlocks, and the 3-rating minimum rule.
-* **`.agents/skills/react-e2e-client/SKILL.md`** — Teaches the AI how to build all React.js pages and implement browser-side **Web Crypto API (AES-GCM)** encryption so messages are encrypted on the user's device before reaching the server.
-* **`.agents/skills/qa-security-auditor/SKILL.md`** — An automatic tester that runs all **13 evaluation scenarios** from our report after every code update and scans the code to ensure no secret keys or unencrypted messages leak.
-* **`.agents/skills/feature-evolution/SKILL.md`** — Teaches the AI how to create safe database migrations (`ALTER TABLE`) and update documentation whenever we evolve the app later.
+- Unique pseudonymous usernames, account creation, and profile setup.
+- Multiple skill roles with role-specific specializations and an optional description.
+- A fixed 4.2 displayed rating until three completed projects; then an average across all completed-project feedback, refreshed after each project.
+- Reciprocal suggestions: every required role and specialization must match exactly in both directions.
+- Open search: available users only; exact role/specialization coverage ranks first, then rating. “Browse all” allows invitations to any available person.
+- Project invitations include a short idea. Recipients can accept, pass, or choose a chat-first conversation.
+- Active project members are excluded from suggestions and search. Members can leave a project at any time; the remaining group can continue. A project can be completed or dissolved, rated, and continued with the same group as a new project.
+- Unlimited team size. Existing members vote on join requests. When all members have voted, the server selects by vote count; ties use newcomer status, fewer projects for newcomers, rating, completed-project count, then a random choice. A candidate must receive majority approval.
+- Click a username/avatar to view rating and completed-project count. Profile reports are supported by the API and demo UI.
 
----
+## Main files
+
+- `client/src/App.jsx` — React screens, local demo data, matching display, invites, project lifecycle, and ratings.
+- `client/src/styles.css` — layout and responsive styles.
+- `client/src/api.js` — authenticated API helper.
+- `server/src.js` — Express API, JWT verification, Argon2id, matching rules, voting, and rating updates.
+- `supabase/schema.sql` — tables, constraints, RLS, and rating refresh function.
+- `.env.example` — server configuration template.
+
+## Important prototype limits
+
+Demo profiles, ratings, votes, and chats are sample data. The demo chat is stored in browser local storage and is **not end-to-end encrypted**. The API starter does not yet implement chat transport or end-to-end key management; do not use it for private conversations. Use a reviewed E2E design before enabling real chat. The SQL/API starter also needs production security review, atomic transactions for simultaneous votes/invites, abuse controls, account recovery, and moderation workflows before public deployment.
 
