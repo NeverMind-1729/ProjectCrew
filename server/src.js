@@ -104,18 +104,22 @@ const isMissingColumnError=err=>{
 const usernameSchema=z.string().trim().min(3).max(24).regex(/^[\p{L}\p{N}_.-]+$/u);
 const emailSchema=z.string().trim().toLowerCase().email().max(254);
 const passwordSchema=z.string().min(10).max(128);
+const safeRoleText=z.string().trim().min(2).max(60).refine(v=>!v.includes('::'),'Invalid role name.');
 const skillItemSchema=z.object({
-  role:z.string().trim().min(2).max(60),
+  role:safeRoleText,
   selfRating:z.coerce.number().int().min(1).max(5).default(3)
 });
 const requirementItemSchema=z.object({
-  role:z.string().trim().min(2).max(60),
+  role:safeRoleText,
   minRating:z.coerce.number().int().min(1).max(5).default(1)
 });
+const prohibitedRoleSchema=safeRoleText;
 const profileSchema=z.object({
   about:z.string().max(500).default(''),
   skills:z.array(skillItemSchema).max(30),
-  requirements:z.array(requirementItemSchema).max(30)
+  requirements:z.array(requirementItemSchema).max(30).default([]),
+  optionalRequirements:z.array(requirementItemSchema).max(30).default([]),
+  prohibitedRoles:z.array(prohibitedRoleSchema).max(30).default([])
 });
 
 function dedupeRoles(items){
@@ -126,7 +130,52 @@ function dedupeRoles(items){
   return [...seen.values()];
 }
 
-// Automatically supports both new (self_rating/min_rating) and legacy (specializations text[]) DB schemas
+// Enforce mutual exclusion across prohibited, required, and optional roles
+function normalizeLookingFor(requirements=[],optionalRequirements=[],prohibitedRoles=[]){
+  const prohibitedMap=new Map();
+  for(const raw of prohibitedRoles){
+    const role=String(raw||'').trim();
+    if(role)prohibitedMap.set(role.toLowerCase(),role);
+  }
+  const requiredMap=new Map();
+  for(const item of requirements){
+    const key=item.role.toLowerCase();
+    if(!prohibitedMap.has(key)){
+      requiredMap.set(key,{role:item.role,minRating:clampStars(item.minRating,1)});
+    }
+  }
+  const optionalMap=new Map();
+  for(const item of optionalRequirements){
+    const key=item.role.toLowerCase();
+    if(!prohibitedMap.has(key)&&!requiredMap.has(key)){
+      optionalMap.set(key,{role:item.role,minRating:clampStars(item.minRating,1)});
+    }
+  }
+  return {
+    requirements:[...requiredMap.values()],
+    optionalRequirements:[...optionalMap.values()],
+    prohibitedRoles:[...prohibitedMap.values()]
+  };
+}
+
+function decodePrefixedRole(rawRole,rawRating){
+  const text=String(rawRole||'');
+  if(text.startsWith('prohibited::')){
+    return {role:text.slice('prohibited::'.length),kind:'prohibited',minRating:null};
+  }
+  if(text.startsWith('optional::')){
+    return {role:text.slice('optional::'.length),kind:'optional',minRating:clampStars(rawRating,1)};
+  }
+  return {role:text,kind:'required',minRating:clampStars(rawRating,1)};
+}
+
+function parseLegacyKind(specs){
+  if(!Array.isArray(specs))return 'required';
+  const marker=specs.find(item=>typeof item==='string'&&/^kind:(required|optional|prohibited)$/.test(item));
+  return marker?marker.split(':')[1]:'required';
+}
+
+// Automatically supports (1) new schema with kind/min_rating, (2) min_rating-only schema, and (3) legacy specializations text[]
 async function fetchSkillsForIds(ids){
   if(!ids.length)return [];
   const res=await supabase.from('skills').select('profile_id,role,self_rating').in('profile_id',ids);
@@ -149,22 +198,52 @@ async function fetchSkillsForIds(ids){
 
 async function fetchRequirementsForIds(ids){
   if(!ids.length)return [];
-  const res=await supabase.from('requirements').select('profile_id,role,min_rating').in('profile_id',ids);
+  const res=await supabase.from('requirements').select('profile_id,role,kind,min_rating').in('profile_id',ids);
   if(!res.error){
-    return (res.data||[]).map(row=>({
-      profile_id:row.profile_id,
-      role:row.role,
-      minRating:clampStars(row.min_rating,1)
-    }));
+    return (res.data||[]).map(row=>{
+      const kind=['required','optional','prohibited'].includes(row.kind)?row.kind:'required';
+      return {
+        profile_id:row.profile_id,
+        role:row.role,
+        kind,
+        minRating:kind==='prohibited'?null:clampStars(row.min_rating,1)
+      };
+    });
   }
   if(!isMissingColumnError(res.error))throw res.error;
-  const fallback=await supabase.from('requirements').select('profile_id,role,specializations').in('profile_id',ids);
-  if(fallback.error)throw fallback.error;
-  return (fallback.data||[]).map(row=>({
-    profile_id:row.profile_id,
-    role:row.role,
-    minRating:parseLegacyRating(row.specializations,1)
-  }));
+
+  const mid=await supabase.from('requirements').select('profile_id,role,min_rating').in('profile_id',ids);
+  if(!mid.error){
+    return (mid.data||[]).map(row=>{
+      const decoded=decodePrefixedRole(row.role,row.min_rating);
+      return {profile_id:row.profile_id,...decoded};
+    });
+  }
+  if(!isMissingColumnError(mid.error))throw mid.error;
+
+  const legacy=await supabase.from('requirements').select('profile_id,role,specializations').in('profile_id',ids);
+  if(legacy.error)throw legacy.error;
+  return (legacy.data||[]).map(row=>{
+    const kind=parseLegacyKind(row.specializations);
+    return {
+      profile_id:row.profile_id,
+      role:row.role,
+      kind,
+      minRating:kind==='prohibited'?null:parseLegacyRating(row.specializations,1)
+    };
+  });
+}
+
+function splitRequirements(rows){
+  const requirements=[];
+  const optionalRequirements=[];
+  const prohibitedRoles=[];
+  for(const row of rows||[]){
+    if(row.kind==='prohibited')prohibitedRoles.push(row.role);
+    else if(row.kind==='optional')optionalRequirements.push({role:row.role,minRating:clampStars(row.minRating,1)});
+    else requirements.push({role:row.role,minRating:clampStars(row.minRating,1)});
+  }
+  return {requirements,optionalRequirements,prohibitedRoles};
 }
 
 async function replaceSkills(profileId,skills){
@@ -182,22 +261,49 @@ async function replaceSkills(profileId,skills){
   if(fbErr)throw fbErr;
 }
 
-async function replaceRequirements(profileId,requirements){
+async function replaceRequirements(profileId,requirements,optionalRequirements=[],prohibitedRoles=[]){
   const {error:delErr}=await supabase.from('requirements').delete().eq('profile_id',profileId);
   if(delErr)throw delErr;
-  if(!requirements.length)return;
-  const {error:insErr}=await supabase.from('requirements').insert(
-    requirements.map(r=>({profile_id:profileId,role:r.role,min_rating:clampStars(r.minRating,1)}))
-  );
+  const normalized=normalizeLookingFor(requirements,optionalRequirements,prohibitedRoles);
+  const allRows=[
+    ...normalized.requirements.map(r=>({profile_id:profileId,role:r.role,kind:'required',min_rating:clampStars(r.minRating,1)})),
+    ...normalized.optionalRequirements.map(r=>({profile_id:profileId,role:r.role,kind:'optional',min_rating:clampStars(r.minRating,1)})),
+    ...normalized.prohibitedRoles.map(role=>({profile_id:profileId,role,kind:'prohibited',min_rating:null}))
+  ];
+  if(!allRows.length)return;
+
+  const {error:insErr}=await supabase.from('requirements').insert(allRows);
   if(!insErr)return;
-  if(!isMissingColumnError(insErr))throw insErr;
-  const {error:fbErr}=await supabase.from('requirements').insert(
-    requirements.map(r=>({profile_id:profileId,role:r.role,specializations:[`rating:${clampStars(r.minRating,1)}`]}))
-  );
+  if(!isMissingColumnError(insErr)){
+    // If NOT NULL still exists on min_rating alongside kind column, retry prohibited rows with min_rating: 1
+    if(insErr.code==='23502'){
+      const retryRows=allRows.map(r=>r.kind==='prohibited'?{...r,min_rating:1}:r);
+      const {error:retryErr}=await supabase.from('requirements').insert(retryRows);
+      if(!retryErr)return;
+      throw retryErr;
+    }
+    throw insErr;
+  }
+
+  const midRows=[
+    ...normalized.requirements.map(r=>({profile_id:profileId,role:r.role,min_rating:clampStars(r.minRating,1)})),
+    ...normalized.optionalRequirements.map(r=>({profile_id:profileId,role:`optional::${r.role}`,min_rating:clampStars(r.minRating,1)})),
+    ...normalized.prohibitedRoles.map(role=>({profile_id:profileId,role:`prohibited::${role}`,min_rating:1}))
+  ];
+  const {error:midErr}=await supabase.from('requirements').insert(midRows);
+  if(!midErr)return;
+  if(!isMissingColumnError(midErr))throw midErr;
+
+  const legacyRows=[
+    ...normalized.requirements.map(r=>({profile_id:profileId,role:r.role,specializations:['kind:required',`rating:${clampStars(r.minRating,1)}`]})),
+    ...normalized.optionalRequirements.map(r=>({profile_id:profileId,role:r.role,specializations:['kind:optional',`rating:${clampStars(r.minRating,1)}`]})),
+    ...normalized.prohibitedRoles.map(role=>({profile_id:profileId,role,specializations:['kind:prohibited']}))
+  ];
+  const {error:fbErr}=await supabase.from('requirements').insert(legacyRows);
   if(fbErr)throw fbErr;
 }
 
-function safeProfile(row,skills=[],requirements=[]){
+function safeProfile(row,skills=[],requirements=[],optionalRequirements=[],prohibitedRoles=[]){
   return {
     id:row.id,
     username:row.username,
@@ -206,7 +312,9 @@ function safeProfile(row,skills=[],requirements=[]){
     completedProjects:row.completed_projects||0,
     profileComplete:row.profile_complete,
     skills,
-    requirements
+    requirements,
+    optionalRequirements,
+    prohibitedRoles
   };
 }
 
@@ -227,17 +335,21 @@ function sanitizeFallbackUsername(authUser){
 }
 
 async function getProfile(id){
-  const [{data:p,error:e},skills,requirements]=await Promise.all([
+  const [{data:p,error:e},skills,reqRows]=await Promise.all([
     supabase.from('profiles').select('id,username,about,rating,completed_projects,profile_complete').eq('id',id).maybeSingle(),
     fetchSkillsForIds([id]),
     fetchRequirementsForIds([id])
   ]);
   if(e)throw e;
-  return p?safeProfile(
+  if(!p)return null;
+  const {requirements,optionalRequirements,prohibitedRoles}=splitRequirements(reqRows);
+  return safeProfile(
     p,
     skills.map(({role,selfRating})=>({role,selfRating})),
-    requirements.map(({role,minRating})=>({role,minRating}))
-  ):null;
+    requirements,
+    optionalRequirements,
+    prohibitedRoles
+  );
 }
 
 async function ensureProfileForAuthUser(authUser){
@@ -299,17 +411,22 @@ async function auth(req,res,next){
 
 async function publicProfiles(ids){
   if(!ids.length)return [];
-  const [p,skills,requirements]=await Promise.all([
+  const [p,skills,reqRows]=await Promise.all([
     supabase.from('profiles').select('id,username,about,rating,completed_projects,profile_complete').in('id',ids),
     fetchSkillsForIds(ids),
     fetchRequirementsForIds(ids)
   ]);
   if(p.error)throw p.error;
-  return (p.data||[]).map(row=>safeProfile(
-    row,
-    skills.filter(x=>x.profile_id===row.id).map(({role,selfRating})=>({role,selfRating})),
-    requirements.filter(x=>x.profile_id===row.id).map(({role,minRating})=>({role,minRating}))
-  ));
+  return (p.data||[]).map(row=>{
+    const {requirements,optionalRequirements,prohibitedRoles}=splitRequirements(reqRows.filter(x=>x.profile_id===row.id));
+    return safeProfile(
+      row,
+      skills.filter(x=>x.profile_id===row.id).map(({role,selfRating})=>({role,selfRating})),
+      requirements,
+      optionalRequirements,
+      prohibitedRoles
+    );
+  });
 }
 
 async function availableProfiles(exceptId){
@@ -328,6 +445,13 @@ async function availableProfiles(exceptId){
 function roleMatches(need,skills){
   const found=skills.find(s=>s.role.toLowerCase()===need.role.toLowerCase());
   return Boolean(found&&clampStars(found.selfRating,3)>=clampStars(need.minRating,1));
+}
+
+// Prohibited regardless of skill level (1-5 stars)
+function hasProhibitedRole(prohibitedRoles,skills){
+  if(!prohibitedRoles?.length||!skills?.length)return false;
+  const blocked=new Set(prohibitedRoles.map(r=>String(r||'').trim().toLowerCase()).filter(Boolean));
+  return skills.some(s=>blocked.has(String(s.role||'').trim().toLowerCase()));
 }
 
 function hasExactNeeds(needs,skills){
@@ -507,12 +631,16 @@ app.put('/api/me/profile',auth,asyncRoute(async(req,res)=>{
   if(!parsed.success)return fail(res,400,'Check your roles, star ratings (1 to 5), and description fields.');
   const about=parsed.data.about;
   const skills=dedupeRoles(parsed.data.skills);
-  const requirements=dedupeRoles(parsed.data.requirements);
+  const {requirements,optionalRequirements,prohibitedRoles}=normalizeLookingFor(
+    parsed.data.requirements,
+    parsed.data.optionalRequirements,
+    parsed.data.prohibitedRoles
+  );
   await ensureProfileForAuthUser(req.authUser);
   const {error}=await supabase.from('profiles').update({about,profile_complete:skills.length>0}).eq('id',req.userId);
   if(error)throw error;
   await replaceSkills(req.userId,skills);
-  await replaceRequirements(req.userId,requirements);
+  await replaceRequirements(req.userId,requirements,optionalRequirements,prohibitedRoles);
   res.json(ownProfile(await getProfile(req.userId),req.authUser));
 }));
 
@@ -522,9 +650,19 @@ app.get('/api/people/suggestions',auth,asyncRoute(async(req,res)=>{
   if(await currentProject(req.userId))return res.json([]);
   const candidates=await availableProfiles(req.userId);
   const matches=candidates
-    .map(person=>({...person,matchCount:matchCount(me.requirements,person.skills)+matchCount(person.requirements,me.skills)}))
-    .filter(person=>hasExactNeeds(me.requirements,person.skills)&&hasExactNeeds(person.requirements,me.skills));
-  matches.sort((a,b)=>b.rating-a.rating||b.completedProjects-a.completedProjects);
+    .filter(person=>
+      !hasProhibitedRole(me.prohibitedRoles,person.skills)&&
+      !hasProhibitedRole(person.prohibitedRoles,me.skills)&&
+      hasExactNeeds(me.requirements,person.skills)&&
+      hasExactNeeds(person.requirements,me.skills)
+    )
+    .map(person=>({
+      ...person,
+      matchCount:matchCount(me.requirements,person.skills)+matchCount(person.requirements,me.skills),
+      optionalMatched:matchCount(me.optionalRequirements,person.skills),
+      mutualOptionalCount:matchCount(me.optionalRequirements,person.skills)+matchCount(person.optionalRequirements,me.skills)
+    }));
+  matches.sort((a,b)=>b.mutualOptionalCount-a.mutualOptionalCount||b.rating-a.rating||b.completedProjects-a.completedProjects);
   res.json(matches);
 }));
 
@@ -532,7 +670,14 @@ app.get('/api/people/search',auth,asyncRoute(async(req,res)=>{
   if(await currentProject(req.userId))return fail(res,409,'Finish or leave your current project before searching.');
   const role=String(req.query.role||'').trim();
   const minRating=req.query.minRating!==undefined?clampStars(req.query.minRating,1):1;
+  const rawExclude=req.query.exclude;
+  const excludedRoles=(Array.isArray(rawExclude)?rawExclude:String(rawExclude||'').split(','))
+    .map(r=>String(r||'').trim())
+    .filter(Boolean);
   let rows=await availableProfiles(req.userId);
+  if(excludedRoles.length){
+    rows=rows.filter(p=>!hasProhibitedRole(excludedRoles,p.skills));
+  }
   if(role){
     rows=rows.filter(p=>p.skills.some(s=>
       s.role.toLowerCase()===role.toLowerCase()&&

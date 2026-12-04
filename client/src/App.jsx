@@ -1,21 +1,6 @@
-import {useEffect,useMemo,useState} from 'react';
+import {useEffect,useId,useMemo,useRef,useState} from 'react';
 import {api,setToken} from './api.js';
-
-const ROLES=[
- 'Programmer',
- '3D Model Artist',
- '3D Artist',
- '2D Artist',
- 'Sound Designer',
- 'Story Writer',
- 'Game Designer',
- 'UI/UX Designer',
- 'Animator',
- 'Human Resources',
- 'Project Manager',
- 'Illustrator',
- 'Producer'
-];
+import {ROLE_CATEGORIES,ROLE_ENTRIES} from './roles.js';
 
 const SKILL_LEVELS={
  1:'Beginner',
@@ -38,25 +23,40 @@ const normalizeRequirements=list=>Array.isArray(list)
  ? list.filter(x=>x&&x.role).map(x=>({role:x.role,minRating:clampStars(x.minRating,1)}))
  : [];
 
+const normalizeProhibited=list=>Array.isArray(list)
+ ? [...new Set(list.map(x=>typeof x==='string'?x.trim():String(x?.role||'').trim()).filter(Boolean))]
+ : [];
+
 const normalizePerson=p=>p
- ? {...p,skills:normalizeSkills(p.skills),requirements:normalizeRequirements(p.requirements)}
+ ? {
+    ...p,
+    skills:normalizeSkills(p.skills),
+    requirements:normalizeRequirements(p.requirements),
+    optionalRequirements:normalizeRequirements(p.optionalRequirements),
+    prohibitedRoles:normalizeProhibited(p.prohibitedRoles)
+   }
  : null;
 
 const SEED=[
- {id:'m1',username:'RileyK',about:'I make character and environment models for small games.',rating:4.6,completedProjects:2,skills:[{role:'3D Model Artist',selfRating:4}],requirements:[{role:'Programmer',minRating:3}]},
- {id:'m2',username:'AvaM',about:'Indie developer who enjoys cozy, story-rich games.',rating:4.8,completedProjects:5,skills:[{role:'Programmer',selfRating:5}],requirements:[{role:'2D Artist',minRating:3}]},
- {id:'m3',username:'NoahP',about:'Sound and music for interactive projects.',rating:4.2,completedProjects:0,skills:[{role:'Sound Designer',selfRating:3}],requirements:[{role:'Programmer',minRating:2}]},
- {id:'m4',username:'MinaS',about:'I build 2D worlds and simple animations.',rating:4.9,completedProjects:8,skills:[{role:'2D Artist',selfRating:5},{role:'Animator',selfRating:4}],requirements:[{role:'Programmer',minRating:3}]},
- {id:'m5',username:'TheoB',about:'Game programmer, learning with every project.',rating:4.2,completedProjects:1,skills:[{role:'Programmer',selfRating:3}],requirements:[{role:'3D Model Artist',minRating:2}]},
- {id:'m6',username:'SanaV',about:'I create props and 3D environments.',rating:4.7,completedProjects:4,skills:[{role:'3D Model Artist',selfRating:4}],requirements:[{role:'Sound Designer',minRating:3}]},
- {id:'m7',username:'LeeJ',about:'Happy to collaborate on community projects.',rating:4.4,completedProjects:3,skills:[{role:'UI/UX Designer',selfRating:4}],requirements:[{role:'Programmer',minRating:3}]}
+ {id:'m1',username:'RileyK',about:'I make character and environment models for small games.',rating:4.6,completedProjects:2,skills:[{role:'3D Model Artist',selfRating:4}],requirements:[{role:'Programmer',minRating:3}],optionalRequirements:[{role:'Sound Designer',minRating:2}],prohibitedRoles:[]},
+ {id:'m2',username:'AvaM',about:'Indie developer who enjoys cozy, story-rich games.',rating:4.8,completedProjects:5,skills:[{role:'Programmer',selfRating:5}],requirements:[{role:'2D Artist',minRating:3}],optionalRequirements:[{role:'Story Writer',minRating:2}],prohibitedRoles:['Producer']},
+ {id:'m3',username:'NoahP',about:'Sound and music for interactive projects.',rating:4.2,completedProjects:0,skills:[{role:'Sound Designer',selfRating:3}],requirements:[{role:'Programmer',minRating:2}],optionalRequirements:[],prohibitedRoles:[]},
+ {id:'m4',username:'MinaS',about:'I build 2D worlds and simple animations.',rating:4.9,completedProjects:8,skills:[{role:'2D Artist',selfRating:5},{role:'Animator',selfRating:4}],requirements:[{role:'Programmer',minRating:3}],optionalRequirements:[{role:'UI/UX Designer',minRating:2}],prohibitedRoles:[]},
+ {id:'m5',username:'TheoB',about:'Game programmer, learning with every project.',rating:4.2,completedProjects:1,skills:[{role:'Programmer',selfRating:3}],requirements:[{role:'3D Model Artist',minRating:2}],optionalRequirements:[{role:'Animator',minRating:1}],prohibitedRoles:['Human Resources']},
+ {id:'m6',username:'SanaV',about:'I create props and 3D environments.',rating:4.7,completedProjects:4,skills:[{role:'3D Model Artist',selfRating:4}],requirements:[{role:'Sound Designer',minRating:3}],optionalRequirements:[],prohibitedRoles:[]},
+ {id:'m7',username:'LeeJ',about:'Happy to collaborate on community projects.',rating:4.4,completedProjects:3,skills:[{role:'UI/UX Designer',selfRating:4}],requirements:[{role:'Programmer',minRating:3}],optionalRequirements:[{role:'2D Artist',minRating:2}],prohibitedRoles:[]}
 ];
 
 const seedInvites=[{id:'sample-invite',senderId:'m2',sender:'AvaM',idea:'A short cozy puzzle game about a little forest library.',source:'suggestion',status:'pending'}];
 
 const roleFits=(need,skills)=>{
- const found=(skills||[]).find(s=>s.role===need.role);
+ const found=(skills||[]).find(s=>s.role.toLowerCase()===need.role.toLowerCase());
  return Boolean(found&&clampStars(found.selfRating,3)>=clampStars(need.minRating,1));
+};
+const hasProhibited=(prohibitedRoles,skills)=>{
+ if(!prohibitedRoles?.length||!skills?.length)return false;
+ const blocked=new Set(prohibitedRoles.map(r=>String(r||'').trim().toLowerCase()).filter(Boolean));
+ return skills.some(s=>blocked.has(String(s.role||'').trim().toLowerCase()));
 };
 const exact=(requirements,skills)=>requirements.length>0&&requirements.every(r=>roleFits(r,skills));
 const matches=(requirements,skills)=>requirements.filter(r=>roleFits(r,skills)).length;
@@ -65,7 +65,7 @@ const activeProject=(u,projects)=>projects.find(p=>p.status==='active'&&p.member
 const byRating=(a,b)=>Number(shownRating(b))-Number(shownRating(a));
 const persist=(key,value)=>localStorage.setItem(key,JSON.stringify(value));
 const load=(key,fallback)=>{try{return JSON.parse(localStorage.getItem(key))??fallback}catch{return fallback}};
-const demoUser=()=>({id:'demo-user',username:'JordanD',about:'',rating:4.2,completedProjects:0,skills:[],requirements:[],profileComplete:false});
+const demoUser=()=>({id:'demo-user',username:'JordanD',about:'',rating:4.2,completedProjects:0,skills:[],requirements:[],optionalRequirements:[],prohibitedRoles:[],profileComplete:false});
 
 function StarIcon({filled,size=18}){
  return (
@@ -114,14 +114,284 @@ function StarBadge({value,suffix=''}){
  );
 }
 
-function RoleRows({value,onChange,label,hint,mode='skill'}){
- const [choice,setChoice]=useState('');
+function HighlightText({text,query}){
+ const clean=query.trim();
+ if(!clean)return text;
+ const lower=text.toLowerCase();
+ const needle=clean.toLowerCase();
+ const idx=lower.indexOf(needle);
+ if(idx===-1)return text;
+ return (
+  <>
+   {text.slice(0,idx)}
+   <mark className="role-option-mark">{text.slice(idx,idx+needle.length)}</mark>
+   {text.slice(idx+needle.length)}
+  </>
+ );
+}
+
+function RoleSearchPicker({
+ onSelect,
+ selectedRoles=[],
+ blockedRoles=[],
+ placeholder='Search roles to add...',
+ variant='default',
+ ariaLabel='Search roles'
+}){
+ const [query,setQuery]=useState('');
+ const [open,setOpen]=useState(false);
+ const [activeIndex,setActiveIndex]=useState(0);
+ const wrapRef=useRef(null);
+ const inputRef=useRef(null);
+ const listRef=useRef(null);
+ const listId=useId();
+
+ const selectedSet=useMemo(
+  ()=>new Set(selectedRoles.map(r=>String(r||'').toLowerCase())),
+  [selectedRoles]
+ );
+ const blockedSet=useMemo(
+  ()=>new Set(blockedRoles.map(r=>String(r||'').toLowerCase())),
+  [blockedRoles]
+ );
+
+ const availableEntries=useMemo(
+  ()=>ROLE_ENTRIES.filter(e=>{
+   const key=e.role.toLowerCase();
+   return !selectedSet.has(key)&&!blockedSet.has(key);
+  }),
+  [selectedSet,blockedSet]
+ );
+
+ const filteredEntries=useMemo(()=>{
+  const raw=query.trim().toLowerCase();
+  if(!raw)return availableEntries;
+  const tokens=raw.split(/\s+/).filter(Boolean);
+  const scored=[];
+  for(const entry of availableEntries){
+   const roleLower=entry.role.toLowerCase();
+   const catLower=entry.category.toLowerCase();
+   const combined=`${roleLower} ${catLower}`;
+   if(!tokens.every(t=>combined.includes(t)))continue;
+   let rank=4;
+   if(roleLower===raw)rank=0;
+   else if(roleLower.startsWith(raw))rank=1;
+   else if(roleLower.includes(raw))rank=2;
+   else if(catLower.includes(raw))rank=3;
+   scored.push({entry,rank});
+  }
+  scored.sort((a,b)=>a.rank-b.rank||a.entry.role.localeCompare(b.entry.role));
+  return scored.map(s=>s.entry);
+ },[availableEntries,query]);
+
+ const groupedAvailable=useMemo(()=>{
+  if(query.trim())return null;
+  const out=[];
+  let cursor=0;
+  for(const group of ROLE_CATEGORIES){
+   const items=group.roles.filter(r=>{
+    const key=r.toLowerCase();
+    return !selectedSet.has(key)&&!blockedSet.has(key);
+   });
+   if(items.length){
+    out.push({
+     category:group.category,
+     items:items.map(role=>({role,category:group.category,index:cursor++}))
+    });
+   }
+  }
+  return out;
+ },[query,selectedSet,blockedSet]);
+
+ const duplicateReason=useMemo(()=>{
+  const raw=query.trim().toLowerCase();
+  if(!raw||filteredEntries.length>0)return '';
+  const exactEntry=ROLE_ENTRIES.find(e=>e.role.toLowerCase()===raw);
+  if(!exactEntry)return '';
+  if(selectedSet.has(raw))return `"${exactEntry.role}" is already added in this section.`;
+  if(blockedSet.has(raw))return `"${exactEntry.role}" is already used in another Looking for section.`;
+  return '';
+ },[query,filteredEntries.length,selectedSet,blockedSet]);
+
+ useEffect(()=>{
+  setActiveIndex(0);
+ },[query,open]);
+
+ useEffect(()=>{
+  if(!open)return;
+  const onOutside=e=>{
+   if(wrapRef.current&&!wrapRef.current.contains(e.target)){
+    setOpen(false);
+   }
+  };
+  document.addEventListener('mousedown',onOutside);
+  return ()=>document.removeEventListener('mousedown',onOutside);
+ },[open]);
+
+ useEffect(()=>{
+  if(!open||!listRef.current)return;
+  const activeEl=listRef.current.querySelector(`[data-role-idx="${activeIndex}"]`);
+  if(activeEl&&typeof activeEl.scrollIntoView==='function'){
+   activeEl.scrollIntoView({block:'nearest'});
+  }
+ },[activeIndex,open]);
+
+ const choose=role=>{
+  onSelect(role);
+  setQuery('');
+  setActiveIndex(0);
+  setOpen(false);
+ };
+
+ const onKeyDown=e=>{
+  if(e.key==='ArrowDown'){
+   e.preventDefault();
+   if(!open){setOpen(true);return;}
+   if(filteredEntries.length){
+    setActiveIndex(i=>(i+1)%filteredEntries.length);
+   }
+  }else if(e.key==='ArrowUp'){
+   e.preventDefault();
+   if(!open){setOpen(true);return;}
+   if(filteredEntries.length){
+    setActiveIndex(i=>(i-1+filteredEntries.length)%filteredEntries.length);
+   }
+  }else if(e.key==='Enter'){
+   if(open&&filteredEntries.length){
+    e.preventDefault();
+    const target=filteredEntries[activeIndex]||filteredEntries[0];
+    if(target)choose(target.role);
+   }
+  }else if(e.key==='Escape'){
+   if(open){
+    e.preventDefault();
+    setOpen(false);
+   }
+  }
+ };
+
+ const hasQuery=Boolean(query.trim());
+ const activeOptionId=open&&filteredEntries[activeIndex]?`${listId}-opt-${activeIndex}`:undefined;
+
+ return (
+  <div className={variant==='prohibited'?'role-picker role-picker-prohibited':'role-picker'} ref={wrapRef}>
+   <div className="role-search-wrap">
+    <svg className="role-search-icon" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
+     <circle cx="11" cy="11" r="7.5" fill="none" stroke="currentColor" strokeWidth="2"/>
+     <path d="M20 20l-3.8-3.8" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>
+    </svg>
+    <input
+     ref={inputRef}
+     type="text"
+     role="combobox"
+     aria-label={ariaLabel}
+     aria-expanded={open}
+     aria-controls={listId}
+     aria-activedescendant={activeOptionId}
+     aria-autocomplete="list"
+     autoComplete="off"
+     className="role-search-input"
+     value={query}
+     placeholder={availableEntries.length?placeholder:'All roles have been assigned'}
+     disabled={availableEntries.length===0&&!hasQuery}
+     onFocus={()=>setOpen(true)}
+     onChange={e=>{
+      setQuery(e.target.value);
+      if(!open)setOpen(true);
+     }}
+     onKeyDown={onKeyDown}
+    />
+    {hasQuery?(
+     <button
+      type="button"
+      className="role-search-clear"
+      aria-label="Clear role search"
+      onMouseDown={e=>e.preventDefault()}
+      onClick={()=>{
+       setQuery('');
+       setOpen(true);
+       inputRef.current?.focus();
+      }}
+     >
+      ×
+     </button>
+    ):(
+     <span className="role-search-count" aria-hidden="true">{availableEntries.length}</span>
+    )}
+   </div>
+   {open&&(
+    <div className="role-dropdown" id={listId} role="listbox" aria-label={ariaLabel} ref={listRef}>
+     <div className="role-dropdown-meta">
+      {hasQuery
+       ? `${filteredEntries.length} matching ${filteredEntries.length===1?'role':'roles'}`
+       : `${availableEntries.length} roles · type to filter by role or category`}
+     </div>
+     {filteredEntries.length===0?(
+      <div className="role-option-empty">
+       {duplicateReason||`No available roles match "${query.trim()}".`}
+      </div>
+     ):groupedAvailable?(
+      groupedAvailable.map(group=>(
+       <div key={group.category} className="role-group">
+        <div className="role-group-label">{group.category}</div>
+        {group.items.map(item=>(
+         <button
+          key={item.role}
+          id={`${listId}-opt-${item.index}`}
+          data-role-idx={item.index}
+          type="button"
+          role="option"
+          aria-selected={item.index===activeIndex}
+          className={item.index===activeIndex?'role-option active':'role-option'}
+          onMouseEnter={()=>setActiveIndex(item.index)}
+          onMouseDown={e=>{e.preventDefault();choose(item.role);}}
+         >
+          <span className="role-option-name">{item.role}</span>
+          <span className="role-option-add">{variant==='prohibited'?'Prohibit':'+ Add'}</span>
+         </button>
+        ))}
+       </div>
+      ))
+     ):(
+      filteredEntries.map((entry,idx)=>(
+       <button
+        key={entry.role}
+        id={`${listId}-opt-${idx}`}
+        data-role-idx={idx}
+        type="button"
+        role="option"
+        aria-selected={idx===activeIndex}
+        className={idx===activeIndex?'role-option active':'role-option'}
+        onMouseEnter={()=>setActiveIndex(idx)}
+        onMouseDown={e=>{e.preventDefault();choose(entry.role);}}
+       >
+        <span className="role-option-name">
+         <HighlightText text={entry.role} query={query}/>
+        </span>
+        <span className="role-option-right">
+         <span className="role-option-cat">{entry.category}</span>
+         <span className="role-option-add">{variant==='prohibited'?'Prohibit':'+ Add'}</span>
+        </span>
+       </button>
+      ))
+     )}
+    </div>
+   )}
+  </div>
+ );
+}
+
+function RoleRows({value,onChange,label,hint,mode='skill',blockedRoles=[],compact=false}){
  const ratingKey=mode==='skill'?'selfRating':'minRating';
  const defaultStars=mode==='skill'?3:1;
+ const selectedNames=value.map(v=>v.role);
  const update=(i,stars)=>onChange(value.map((x,n)=>n===i?{...x,[ratingKey]:stars}:x));
+ const placeholder=mode==='skill'
+  ? 'Search roles you do (e.g. Animator, Backend, Audio)...'
+  : `Search ${label.toLowerCase()} (e.g. Programmer, 3D, Design)...`;
  return (
-  <div className="role-editor">
-   <h3>{label}</h3>
+  <div className={compact?'role-subeditor':'role-editor'}>
+   {compact?<h4>{label}</h4>:<h3>{label}</h3>}
    <p className="muted">{hint}</p>
    {value.map((item,i)=>(
     <div className="role-row" key={item.role}>
@@ -137,29 +407,90 @@ function RoleRows({value,onChange,label,hint,mode='skill'}){
      />
     </div>
    ))}
-   <div className="add-role">
-    <select value={choice} onChange={e=>setChoice(e.target.value)}>
-     <option value="">Choose a role...</option>
-     {ROLES.filter(r=>!value.some(v=>v.role===r)).map(r=><option key={r}>{r}</option>)}
-    </select>
-    <button
-     type="button"
-     className="button light small"
-     onClick={()=>{
-      if(choice){
-       onChange([...value,{role:choice,[ratingKey]:defaultStars}]);
-       setChoice('');
-      }
-     }}
-    >
-     Add role
-    </button>
-   </div>
+   <RoleSearchPicker
+    selectedRoles={selectedNames}
+    blockedRoles={blockedRoles}
+    placeholder={placeholder}
+    ariaLabel={`Search ${label}`}
+    onSelect={role=>onChange([...value,{role,[ratingKey]:defaultStars}])}
+   />
   </div>
  );
 }
 
-function PersonCard({person,onOpen,onInvite,matched,total}){
+function ProhibitedRoleRows({value,onChange,blockedRoles=[]}){
+ return (
+  <div className="role-subeditor prohibited-subeditor">
+   <h4>Prohibited roles</h4>
+   <p className="muted">Exclude anyone who has these roles, regardless of their skill level.</p>
+   {value.length>0&&(
+    <div className="prohibited-list">
+     {value.map(role=>(
+      <div className="prohibited-chip" key={role}>
+       <span>{role}</span>
+       <button type="button" className="chip-remove" aria-label={`Remove prohibited role ${role}`} onClick={()=>onChange(value.filter(r=>r!==role))}>Remove</button>
+      </div>
+     ))}
+    </div>
+   )}
+   <RoleSearchPicker
+    selectedRoles={value}
+    blockedRoles={blockedRoles}
+    variant="prohibited"
+    placeholder="Search roles to prohibit (e.g. Producer, HR, Web3)..."
+    ariaLabel="Search prohibited roles"
+    onSelect={role=>onChange([...value,role])}
+   />
+  </div>
+ );
+}
+
+function LookingForEditor({
+ required,
+ optional,
+ prohibited,
+ onRequiredChange,
+ onOptionalChange,
+ onProhibitedChange,
+ title='Looking for',
+ subtitle='Set required teammate roles, optional nice-to-have roles, and roles you want to exclude.'
+}){
+ const reqNames=required.map(r=>r.role);
+ const optNames=optional.map(r=>r.role);
+ return (
+  <div className="looking-for-group">
+   <div className="looking-for-head">
+    <h3>{title}</h3>
+    <p className="muted">{subtitle}</p>
+   </div>
+   <RoleRows
+    compact
+    value={required}
+    onChange={onRequiredChange}
+    blockedRoles={[...optNames,...prohibited]}
+    label="Required roles"
+    hint="Must-have roles and the minimum 1 to 5 star rating required."
+    mode="requirement"
+   />
+   <RoleRows
+    compact
+    value={optional}
+    onChange={onOptionalChange}
+    blockedRoles={[...reqNames,...prohibited]}
+    label="Optional roles"
+    hint="Nice-to-have roles with the same 1 to 5 star minimum rating. Matching these ranks higher."
+    mode="requirement"
+   />
+   <ProhibitedRoleRows
+    value={prohibited}
+    onChange={onProhibitedChange}
+    blockedRoles={[...reqNames,...optNames]}
+   />
+  </div>
+ );
+}
+
+function PersonCard({person,onOpen,onInvite,matched,total,optionalMatched,optionalTotal}){
  return (
   <article className="person-card">
    <button className="person-main" onClick={()=>onOpen(person)}>
@@ -182,8 +513,15 @@ function PersonCard({person,onOpen,onInvite,matched,total}){
    </button>
    {matched!==undefined&&(
     <div className="coverage">
-     Roles matched <b>{matched}/{total}</b>
+     Required matched <b>{matched}/{total}</b>
      <span className="coveragebar"><i style={{width:(total?matched/total*100:0)+'%'}}/></span>
+     {optionalTotal>0&&<span className="optional-hit">+{optionalMatched||0}/{optionalTotal} optional</span>}
+    </div>
+   )}
+   {matched===undefined&&optionalTotal>0&&(
+    <div className="coverage">
+     Optional matched <b>{optionalMatched||0}/{optionalTotal}</b>
+     <span className="coveragebar"><i style={{width:(optionalTotal?(optionalMatched||0)/optionalTotal*100:0)+'%'}}/></span>
     </div>
    )}
    <div className="person-foot">
@@ -217,8 +555,10 @@ export default function App(){
  const [password,setPassword]=useState('');
  const [authBusy,setAuthBusy]=useState(false);
  const [authFeedback,setAuthFeedback]=useState(null);
- const [draft,setDraft]=useState({about:'',skills:[],requirements:[]});
+ const [draft,setDraft]=useState({about:'',skills:[],requirements:[],optionalRequirements:[],prohibitedRoles:[]});
  const [searchNeeds,setSearchNeeds]=useState([]);
+ const [searchOptional,setSearchOptional]=useState([]);
+ const [searchProhibited,setSearchProhibited]=useState([]);
  const [filterPeople,setFilterPeople]=useState(null);
  const [browseAll,setBrowseAll]=useState(false);
  const [modal,setModal]=useState('');
@@ -234,6 +574,17 @@ export default function App(){
 
  const notify=text=>{setNotice(text);setTimeout(()=>setNotice(''),3500)};
 
+ const openProfileEditor=source=>{
+  setDraft({
+   about:source?.about||'',
+   skills:normalizeSkills(source?.skills),
+   requirements:normalizeRequirements(source?.requirements),
+   optionalRequirements:normalizeRequirements(source?.optionalRequirements),
+   prohibitedRoles:normalizeProhibited(source?.prohibitedRoles)
+  });
+  setView('profileSetup');
+ };
+
  const applySession=(result,messageText)=>{
   const normalized=normalizePerson(result.profile);
   localStorage.removeItem('pc-user');
@@ -245,7 +596,13 @@ export default function App(){
   setInbox([]);
   setProjects([]);
   setThreads([]);
-  setDraft({about:normalized.about||'',skills:normalized.skills||[],requirements:normalized.requirements||[]});
+  setDraft({
+   about:normalized.about||'',
+   skills:normalized.skills||[],
+   requirements:normalized.requirements||[],
+   optionalRequirements:normalized.optionalRequirements||[],
+   prohibitedRoles:normalized.prohibitedRoles||[]
+  });
   setPassword('');
   setAuthFeedback(null);
   setView(normalized.profileComplete?'suggestions':'profileSetup');
@@ -305,13 +662,38 @@ export default function App(){
  const project=user?activeProject(user,projects):null;
  const available=people.filter(p=>p.id!==user?.id&&!activeProject(p,projects));
  const suggestions=useMemo(()=>available
-  .map(p=>({...p,coverage:matches(user?.requirements||[],p.skills),mutual:exact(user?.requirements||[],p.skills)&&exact(p.requirements||[],user?.skills||[])}))
-  .filter(p=>p.mutual)
-  .sort(byRating),[available,user]);
+  .filter(p=>
+   !hasProhibited(user?.prohibitedRoles,p.skills)&&
+   !hasProhibited(p.prohibitedRoles,user?.skills)&&
+   exact(user?.requirements||[],p.skills)&&
+   exact(p.requirements||[],user?.skills||[])
+  )
+  .map(p=>({
+   ...p,
+   coverage:matches(user?.requirements||[],p.skills),
+   optionalMatched:matches(user?.optionalRequirements||[],p.skills),
+   mutualOptionalCount:matches(user?.optionalRequirements||[],p.skills)+matches(p.optionalRequirements||[],user?.skills||[])
+  }))
+  .sort((a,b)=>b.mutualOptionalCount-a.mutualOptionalCount||byRating(a,b)),[available,user]);
+
+ const hasSearchFilters=searchNeeds.length>0||searchOptional.length>0||searchProhibited.length>0;
  const searched=useMemo(()=>(token?(filterPeople||[]):available)
-  .map(p=>({...p,coverage:matches(searchNeeds,p.skills)}))
-  .filter(p=>searchNeeds.length?p.coverage>0:browseAll)
-  .sort((a,b)=>searchNeeds.length?(b.coverage-a.coverage||byRating(a,b)):byRating(a,b)),[token,available,searchNeeds,filterPeople,browseAll]);
+  .filter(p=>!hasProhibited(searchProhibited,p.skills))
+  .map(p=>({
+   ...p,
+   coverage:matches(searchNeeds,p.skills),
+   optionalMatched:matches(searchOptional,p.skills)
+  }))
+  .filter(p=>{
+   if(searchNeeds.length)return p.coverage>0;
+   if(searchOptional.length)return browseAll||p.optionalMatched>0;
+   return browseAll||searchProhibited.length>0;
+  })
+  .sort((a,b)=>
+   (b.coverage-a.coverage)||
+   (b.optionalMatched-a.optionalMatched)||
+   byRating(a,b)
+  ),[token,available,searchNeeds,searchOptional,searchProhibited,filterPeople,browseAll]);
 
  const personById=id=>id===user?.id?user:people.find(p=>p.id===id);
 
@@ -327,7 +709,7 @@ export default function App(){
   setThreads(load('pc-threads',[]));
   const p=demoUser();
   setUser(p);
-  setDraft({about:'',skills:[],requirements:[]});
+  setDraft({about:'',skills:[],requirements:[],optionalRequirements:[],prohibitedRoles:[]});
   setView('profileSetup');
   notify('Demo profile ready. Add your roles and self-assessed ratings to continue.');
  };
@@ -382,9 +764,13 @@ export default function App(){
 
  const saveProfile=async()=>{
   const skills=normalizeSkills(draft.skills);
-  const requirements=normalizeRequirements(draft.requirements);
+  const prohibitedRoles=normalizeProhibited(draft.prohibitedRoles);
+  const blockedSet=new Set(prohibitedRoles.map(r=>r.toLowerCase()));
+  const requirements=normalizeRequirements(draft.requirements).filter(r=>!blockedSet.has(r.role.toLowerCase()));
+  const reqSet=new Set(requirements.map(r=>r.role.toLowerCase()));
+  const optionalRequirements=normalizeRequirements(draft.optionalRequirements).filter(r=>!blockedSet.has(r.role.toLowerCase())&&!reqSet.has(r.role.toLowerCase()));
   if(!skills.length)return notify('Add at least one role to your profile.');
-  const payload={about:draft.about||'',skills,requirements};
+  const payload={about:draft.about||'',skills,requirements,optionalRequirements,prohibitedRoles};
   let updated={...user,...payload,profileComplete:true,rating:user.completedProjects<3?4.2:user.rating};
   if(token){
    try{
@@ -408,11 +794,14 @@ export default function App(){
  },[view,token,project]);
 
  useEffect(()=>{
-  if(!token||view!=='search'||project||(!searchNeeds.length&&!browseAll)){setFilterPeople(null);return;}
+  if(!token||view!=='search'||project||(!hasSearchFilters&&!browseAll)){setFilterPeople(null);return;}
   let live=true;
-  const tasks=searchNeeds.length
-   ? searchNeeds.map(r=>api('/people/search?role='+encodeURIComponent(r.role)+'&minRating='+encodeURIComponent(clampStars(r.minRating,1)),{token}))
-   : [api('/people/search',{token})];
+  const excludeParam=searchProhibited.length?'&exclude='+encodeURIComponent(searchProhibited.join(',')):'';
+  const excludeOnly=searchProhibited.length?'?exclude='+encodeURIComponent(searchProhibited.join(',')):'';
+  const queryRoles=searchNeeds.length?searchNeeds:(browseAll?[]:searchOptional);
+  const tasks=queryRoles.length
+   ? queryRoles.map(r=>api('/people/search?role='+encodeURIComponent(r.role)+'&minRating='+encodeURIComponent(clampStars(r.minRating,1))+excludeParam,{token}))
+   : [api('/people/search'+excludeOnly,{token})];
   Promise.all(tasks).then(groups=>{
    if(!live)return;
    const unique=new Map();
@@ -420,7 +809,7 @@ export default function App(){
    setFilterPeople([...unique.values()]);
   }).catch(()=>setFilterPeople(null));
   return()=>{live=false};
- },[token,view,searchNeeds,project,browseAll]);
+ },[token,view,searchNeeds,searchOptional,searchProhibited,hasSearchFilters,project,browseAll]);
 
  const peopleToSuggest=token?(serverSuggestions||[]):suggestions;
  const openProfile=p=>{setSelected(normalizePerson(p));setModal('person');};
@@ -691,7 +1080,7 @@ export default function App(){
        <div>
         <div className="eyebrow">Profile setup</div>
         <h1>Set up your profile.</h1>
-        <p>Choose your roles, give yourself a 1 to 5 star self-assessed rating for each, and pick the roles you need from teammates.</p>
+        <p>Choose your roles with a 1 to 5 star self-assessed rating, then configure the roles you are looking for.</p>
        </div>
       </div>
       <section className="panel setup">
@@ -702,12 +1091,13 @@ export default function App(){
         hint="Add each role you can take on and rate your own skill level from 1 to 5 stars."
         mode="skill"
        />
-       <RoleRows
-        value={draft.requirements}
-        onChange={v=>setDraft(d=>({...d,requirements:v}))}
-        label="What roles do you need?"
-        hint="Pick the teammate roles you are looking for and the minimum self-assessed star rating."
-        mode="requirement"
+       <LookingForEditor
+        required={draft.requirements}
+        optional={draft.optionalRequirements}
+        prohibited={draft.prohibitedRoles}
+        onRequiredChange={v=>setDraft(d=>({...d,requirements:v}))}
+        onOptionalChange={v=>setDraft(d=>({...d,optionalRequirements:v}))}
+        onProhibitedChange={v=>setDraft(d=>({...d,prohibitedRoles:v}))}
        />
        <label className="about-label">
         About you <span>Optional</span>
@@ -725,20 +1115,45 @@ export default function App(){
        <div>
         <div className="eyebrow">Complementary suggestions</div>
         <h1>People who need what you do.</h1>
-        <p>Suggestions match all listed roles and minimum star ratings in both directions. Members currently on a project are excluded.</p>
+        <p>Suggestions require all listed required roles in both directions, exclude prohibited roles at any skill level, and boost matches with optional roles.</p>
        </div>
-       <button className="button ghost" onClick={()=>{setDraft({about:user.about,skills:normalizeSkills(user.skills),requirements:normalizeRequirements(user.requirements)});setView('profileSetup')}}>Edit profile</button>
+       <button className="button ghost" onClick={()=>openProfileEditor(user)}>Edit profile</button>
       </div>
-      <div className="noticebar">
-       <b>Your required roles</b>
-       {user.requirements.length
-        ? user.requirements.map(r=><span className="tag need role-star-tag" key={r.role}>{r.role} <StarIcon filled size={11}/> {clampStars(r.minRating,1)}+</span>)
-        : <span className="muted">Add needed roles to get reciprocal suggestions.</span>}
+      <div className="noticebar looking-notice">
+       <div className="notice-group">
+        <b>Required</b>
+        {user.requirements.length
+         ? user.requirements.map(r=><span className="tag need role-star-tag" key={r.role}>{r.role} <StarIcon filled size={11}/> {clampStars(r.minRating,1)}+</span>)
+         : <span className="muted">Add required roles to get reciprocal suggestions.</span>}
+       </div>
+       {(user.optionalRequirements||[]).length>0&&(
+        <div className="notice-group">
+         <b>Optional</b>
+         {user.optionalRequirements.map(r=><span className="tag optional role-star-tag" key={r.role}>{r.role} <StarIcon filled size={11}/> {clampStars(r.minRating,1)}+</span>)}
+        </div>
+       )}
+       {(user.prohibitedRoles||[]).length>0&&(
+        <div className="notice-group">
+         <b>Prohibited</b>
+         {user.prohibitedRoles.map(role=><span className="tag prohibited" key={role}>{role}</span>)}
+        </div>
+       )}
       </div>
       {project
        ? <div className="empty"><b>You're already working on a project.</b>You'll appear in suggestions after it ends.</div>
        : peopleToSuggest.length
-        ? <div className="people-grid">{peopleToSuggest.map(p=><PersonCard key={p.id} person={p} matched={p.coverage??matches(user.requirements,p.skills)} total={user.requirements.length} onOpen={openProfile} onInvite={invitePerson}/>)}</div>
+        ? <div className="people-grid">{peopleToSuggest.map(p=>(
+           <PersonCard
+            key={p.id}
+            person={p}
+            matched={p.coverage??matches(user.requirements,p.skills)}
+            total={user.requirements.length}
+            optionalMatched={p.optionalMatched??matches(user.optionalRequirements||[],p.skills)}
+            optionalTotal={(user.optionalRequirements||[]).length}
+            onOpen={openProfile}
+            onInvite={invitePerson}
+           />
+          ))}</div>
         : <div className="empty"><b>No reciprocal matches yet.</b>Open Search to invite an available person even when roles do not match both ways.</div>}
       <div className="incoming">
        <div className="sectionhead"><h2>Invites for you</h2><span>{inbox.filter(i=>i.recipientId===user.id&&i.status==='pending').length} waiting</span></div>
@@ -772,27 +1187,44 @@ export default function App(){
        <div>
         <div className="eyebrow">Open search</div>
         <h1>Search available people.</h1>
-        <p>Search is open to anyone who is not on a current project. Matches rank by roles matched, then overall rating.</p>
+        <p>Filter available members by required roles, optional roles, and prohibited roles (excluded at any skill level).</p>
        </div>
       </div>
       <section className="panel search-panel">
-       <RoleRows
-        value={searchNeeds}
-        onChange={setSearchNeeds}
-        label="Choose required roles and minimum rating"
-        hint="Filter available members by role and minimum 1 to 5 star self-assessed skill level."
-        mode="requirement"
+       <LookingForEditor
+        title="Looking for"
+        subtitle="Prohibited roles are always excluded regardless of the member's star rating."
+        required={searchNeeds}
+        optional={searchOptional}
+        prohibited={searchProhibited}
+        onRequiredChange={setSearchNeeds}
+        onOptionalChange={setSearchOptional}
+        onProhibitedChange={setSearchProhibited}
        />
-       <button className="button light small" onClick={()=>setBrowseAll(v=>!v)}>{browseAll?'Hide all available people':'Browse all available people'}</button>
+       <div className="actions">
+        <button className="button light small" onClick={()=>setBrowseAll(v=>!v)}>{browseAll?'Hide all available people':'Browse all available people'}</button>
+        {hasSearchFilters&&<button className="button ghost small" onClick={()=>{setSearchNeeds([]);setSearchOptional([]);setSearchProhibited([]);}}>Clear filters</button>}
+       </div>
       </section>
       {project
        ? <div className="empty"><b>Search is paused while you're on a project.</b>Finish or dissolve it to search for another project.</div>
-       : searched.length&&(searchNeeds.length||browseAll)
+       : searched.length&&(hasSearchFilters||browseAll)
         ? <>
-           <div className="sectionhead"><h2>Available people</h2><span>{searched.length} results  |  sorted by matched roles, then rating</span></div>
-           <div className="people-grid">{searched.map(p=><PersonCard key={p.id} person={p} matched={searchNeeds.length?p.coverage:undefined} total={searchNeeds.length} onOpen={openProfile} onInvite={invitePerson}/>)}</div>
+           <div className="sectionhead"><h2>Available people</h2><span>{searched.length} results  |  sorted by required, optional, then rating</span></div>
+           <div className="people-grid">{searched.map(p=>(
+            <PersonCard
+             key={p.id}
+             person={p}
+             matched={searchNeeds.length?p.coverage:undefined}
+             total={searchNeeds.length}
+             optionalMatched={p.optionalMatched}
+             optionalTotal={searchOptional.length}
+             onOpen={openProfile}
+             onInvite={invitePerson}
+            />
+           ))}</div>
           </>
-        : <div className="empty"><b>{searchNeeds.length?'No available matches.':'Choose a role or browse all available people.'}</b>Members matching more of your selected roles and minimum star ratings appear first. You can also browse and invite any available person.</div>}
+        : <div className="empty"><b>{hasSearchFilters?'No available matches.':'Choose a role filter or browse all available people.'}</b>Members matching more required and optional roles appear first. Anyone with a prohibited role is excluded regardless of skill level.</div>}
      </>
     )}
 
@@ -920,7 +1352,7 @@ export default function App(){
         <p>Rating: {shownRating(user)} rating  |  {user.completedProjects} completed projects</p>
         {token&&user.email&&<p className="private-email">Private email: <b>{user.email}</b></p>}
        </div>
-       <button className="button" onClick={()=>{setDraft({about:user.about,skills:normalizeSkills(user.skills),requirements:normalizeRequirements(user.requirements)});setView('profileSetup')}}>Edit profile</button>
+       <button className="button" onClick={()=>openProfileEditor(user)}>Edit profile</button>
       </div>
       <section className="panel profile-view"><ProfileDetails person={user}/></section>
      </>
@@ -1004,6 +1436,9 @@ export default function App(){
 function ProfileDetails({person}){
  const skills=normalizeSkills(person.skills);
  const requirements=normalizeRequirements(person.requirements);
+ const optionalRequirements=normalizeRequirements(person.optionalRequirements);
+ const prohibitedRoles=normalizeProhibited(person.prohibitedRoles);
+ const hasAnyLookingFor=requirements.length||optionalRequirements.length||prohibitedRoles.length;
  return (
   <div className="profile-modal-block">
    <h3>Roles &amp; self-assessed ratings</h3>
@@ -1018,16 +1453,44 @@ function ProfileDetails({person}){
     </div>
    ):<p>No roles added yet.</p>}
    <h3>Looking for</h3>
-   {requirements.length?(
-    <div className="role-rating-list">
-     {requirements.map(r=>(
-      <div className="role-rating-item need" key={r.role}>
-       <span>{r.role}</span>
-       <StarBadge value={r.minRating} suffix={r.minRating===5?' only':' min'}/>
-      </div>
-     ))}
+   {hasAnyLookingFor?(
+    <div className="looking-for-summary">
+     <div className="looking-subsection">
+      <h4>Required roles</h4>
+      {requirements.length?(
+       <div className="role-rating-list">
+        {requirements.map(r=>(
+         <div className="role-rating-item need" key={r.role}>
+          <span>{r.role}</span>
+          <StarBadge value={r.minRating} suffix={r.minRating===5?' only':' min'}/>
+         </div>
+        ))}
+       </div>
+      ):<p className="tiny-muted">None listed.</p>}
+     </div>
+     <div className="looking-subsection">
+      <h4>Optional roles</h4>
+      {optionalRequirements.length?(
+       <div className="role-rating-list">
+        {optionalRequirements.map(r=>(
+         <div className="role-rating-item optional" key={r.role}>
+          <span>{r.role}</span>
+          <StarBadge value={r.minRating} suffix={r.minRating===5?' only':' min'}/>
+         </div>
+        ))}
+       </div>
+      ):<p className="tiny-muted">None listed.</p>}
+     </div>
+     <div className="looking-subsection">
+      <h4>Prohibited roles</h4>
+      {prohibitedRoles.length?(
+       <div className="tags">
+        {prohibitedRoles.map(role=><span className="tag prohibited" key={role}>{role}</span>)}
+       </div>
+      ):<p className="tiny-muted">None listed.</p>}
+     </div>
     </div>
-   ):<p>No teammate roles listed.</p>}
+   ):<p>No teammate preferences listed.</p>}
    <h3>About</h3>
    <p>{person.about||'No description added.'}</p>
   </div>

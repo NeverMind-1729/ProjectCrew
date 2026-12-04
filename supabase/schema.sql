@@ -24,7 +24,11 @@ create table if not exists public.requirements (
   id uuid primary key default gen_random_uuid(),
   profile_id uuid not null references public.profiles(id) on delete cascade,
   role text not null,
-  min_rating integer not null default 1 check (min_rating between 1 and 5),
+  kind text not null default 'required' check (kind in ('required','optional','prohibited')),
+  min_rating integer check (
+    (kind = 'prohibited' and min_rating is null) or
+    (kind in ('required','optional') and min_rating between 1 and 5)
+  ),
   unique(profile_id, role)
 );
 

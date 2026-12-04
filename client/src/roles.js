@@ -1,0 +1,171 @@
+export const ROLE_CATEGORIES = [
+  {
+    category: 'Engineering & Tech',
+    roles: [
+      'Programmer',
+      'Frontend Developer',
+      'Backend Developer',
+      'Full-Stack Developer',
+      'Game Programmer',
+      'Gameplay Programmer',
+      'Graphics Programmer',
+      'Engine Programmer',
+      'Network Programmer',
+      'Tools Programmer',
+      'UI Programmer',
+      'AI/ML Engineer',
+      'Data Scientist',
+      'Data Engineer',
+      'Mobile Developer',
+      'iOS Developer',
+      'Android Developer',
+      'Cross-Platform Developer',
+      'DevOps Engineer',
+      'Cloud Engineer',
+      'Site Reliability Engineer',
+      'Systems Engineer',
+      'Embedded Engineer',
+      'Robotics Engineer',
+      'Security Engineer',
+      'Database Administrator',
+      'API Architect',
+      'Technical Architect',
+      'Web3 Developer',
+      'AR/VR Developer',
+      'QA Engineer',
+      'Automation Tester',
+      'Playtester'
+    ]
+  },
+  {
+    category: 'Art & Visuals',
+    roles: [
+      '3D Model Artist',
+      '3D Artist',
+      '2D Artist',
+      'Animator',
+      '3D Animator',
+      '2D Animator',
+      'Technical Animator',
+      'Illustrator',
+      'Concept Artist',
+      'Character Artist',
+      'Environment Artist',
+      'Prop Artist',
+      'Pixel Artist',
+      'Voxel Artist',
+      'VFX Artist',
+      'Shader Artist',
+      'Technical Artist',
+      'Lighting Artist',
+      'Texture Artist',
+      'Rigger',
+      'Storyboard Artist',
+      'Motion Designer',
+      'Graphic Designer',
+      'Brand Designer',
+      'Vector Artist',
+      'Matte Painter',
+      'Comic Artist'
+    ]
+  },
+  {
+    category: 'Design & UX',
+    roles: [
+      'Game Designer',
+      'Level Designer',
+      'Systems Designer',
+      'Combat Designer',
+      'Economy Designer',
+      'Narrative Designer',
+      'Quest Designer',
+      'Puzzle Designer',
+      'Multiplayer Designer',
+      'Board Game Designer',
+      'UI/UX Designer',
+      'UI Designer',
+      'UX Researcher',
+      'Interaction Designer',
+      'Product Designer',
+      'Design Systems Lead',
+      'Accessibility Specialist',
+      'Prototyper',
+      'Information Architect'
+    ]
+  },
+  {
+    category: 'Audio & Video',
+    roles: [
+      'Sound Designer',
+      'Music Composer',
+      'Audio Engineer',
+      'Audio Programmer',
+      'Voice Actor',
+      'Voice Director',
+      'Foley Artist',
+      'Mixing Engineer',
+      'Mastering Engineer',
+      'Video Editor',
+      'Trailer Editor',
+      'Cinematographer',
+      'Film Director',
+      'Colorist',
+      'Podcast Producer',
+      'Streamer / Host'
+    ]
+  },
+  {
+    category: 'Writing & Content',
+    roles: [
+      'Story Writer',
+      'Screenwriter',
+      'Dialogue Writer',
+      'Worldbuilder',
+      'Lore Writer',
+      'Copywriter',
+      'Technical Writer',
+      'Content Strategist',
+      'Content Creator',
+      'Editor / Proofreader',
+      'Localization Specialist',
+      'Translator',
+      'Documentation Lead'
+    ]
+  },
+  {
+    category: 'Production & Business',
+    roles: [
+      'Producer',
+      'Executive Producer',
+      'Associate Producer',
+      'Project Manager',
+      'Product Manager',
+      'Scrum Master',
+      'Creative Director',
+      'Art Director',
+      'Technical Director',
+      'Audio Director',
+      'Human Resources',
+      'Recruiter',
+      'Community Manager',
+      'Social Media Manager',
+      'Marketing Strategist',
+      'Growth Marketer',
+      'PR Specialist',
+      'Business Developer',
+      'Financial Analyst',
+      'Legal Advisor',
+      'Event Organizer',
+      'Grant Writer',
+      'Sales Lead',
+      'Customer Support',
+      'Operations Manager'
+    ]
+  }
+];
+
+export const ROLE_ENTRIES = ROLE_CATEGORIES.flatMap(({ category, roles }) =>
+  roles.map(role => ({ role, category }))
+);
+
+export const ROLES = ROLE_ENTRIES.map(entry => entry.role);
