@@ -5,6 +5,7 @@ import express from 'express';
 import cors from 'cors';
 import {createClient} from '@supabase/supabase-js';
 import {z} from 'zod';
+import {computeTeamProfile,evaluateTeamMatch,compareTeamSuggestions} from '../client/src/teamMatching.js';
 
 const app=express();
 app.set('trust proxy',1);
@@ -475,6 +476,70 @@ function matchCount(needs,skills){
   return needs.filter(need=>roleMatches(need,skills)).length;
 }
 
+async function loadActiveTeams(projectIds=null){
+  let q=supabase
+    .from('projects')
+    .select('id,name,idea,status,created_by,created_at')
+    .eq('status','active')
+    .order('created_at',{ascending:false});
+  if(Array.isArray(projectIds)){
+    if(!projectIds.length)return [];
+    q=q.in('id',projectIds);
+  }
+  const {data:projectRows,error:pErr}=await q;
+  if(pErr)throw pErr;
+  if(!projectRows?.length)return [];
+  const ids=projectRows.map(p=>p.id);
+  const {data:memberRows,error:mErr}=await supabase
+    .from('project_members')
+    .select('project_id,profile_id')
+    .in('project_id',ids)
+    .is('left_at',null);
+  if(mErr)throw mErr;
+  const uniqueMemberIds=[...new Set((memberRows||[]).map(m=>m.profile_id).filter(Boolean))];
+  const profiles=await publicProfiles(uniqueMemberIds);
+  const profileById=new Map(profiles.map(p=>[p.id,p]));
+  const membersByProject=new Map();
+  for(const row of memberRows||[]){
+    const prof=profileById.get(row.profile_id);
+    if(!prof)continue;
+    const list=membersByProject.get(row.project_id)||[];
+    list.push(prof);
+    membersByProject.set(row.project_id,list);
+  }
+  return projectRows
+    .map(row=>{
+      const members=membersByProject.get(row.id)||[];
+      return {
+        ...row,
+        members,
+        teamProfile:computeTeamProfile(members)
+      };
+    })
+    .filter(team=>team.members.length>0);
+}
+
+async function syncTeamSnapshot(projectId){
+  if(!projectId)return null;
+  const [team]=await loadActiveTeams([projectId]);
+  if(!team)return null;
+  const tp=team.teamProfile;
+  const {error}=await supabase
+    .from('projects')
+    .update({
+      offered_roles:tp.offeredRoles.map(({role,maxRating,avgRating,count})=>({role,maxRating,avgRating,count})),
+      required_roles:tp.requiredRoles.map(({role,minRating,count})=>({role,minRating,count})),
+      optional_roles:tp.optionalRoles.map(({role,minRating,count})=>({role,minRating,count})),
+      prohibited_roles:tp.prohibitedRoles
+    })
+    .eq('id',projectId);
+  if(error&&!isMissingColumnError(error)){
+    // Log-free non-fatal safeguard: live member aggregation always stays authoritative
+    console.warn('Could not persist optional team snapshot:',error.code||error.message);
+  }
+  return team;
+}
+
 async function refreshRating(id){
   const [{data:projects},skills]=await Promise.all([
     supabase
@@ -663,6 +728,10 @@ app.put('/api/me/profile',auth,asyncRoute(async(req,res)=>{
   if(error)throw error;
   await replaceSkills(req.userId,skills);
   await replaceRequirements(req.userId,requirements,optionalRequirements,prohibitedRoles);
+  const activeProj=await currentProject(req.userId);
+  if(activeProj?.id){
+    await syncTeamSnapshot(activeProj.id).catch(()=>{});
+  }
   res.json(ownProfile(await getProfile(req.userId),req.authUser));
 }));
 
@@ -866,7 +935,7 @@ app.post('/api/invites/:id/respond',auth,asyncRoute(async(req,res)=>{
         .single();
       if(e)throw e;
       await supabase.from('project_members').insert([{project_id:p.id,profile_id:invite.sender_id},{project_id:p.id,profile_id:req.userId}]);
-      project=p;
+      project=(await syncTeamSnapshot(p.id).catch(()=>null))||p;
     }
   }
   const status=choice.data==='accept'?'accepted':choice.data==='pass'?'passed':'chat_only';
@@ -910,16 +979,144 @@ app.post('/api/projects/:id/invites',auth,asyncRoute(async(req,res)=>{
   res.status(201).json(enriched||data);
 }));
 
+app.get('/api/teams/suggestions',auth,asyncRoute(async(req,res)=>{
+  const me=await getProfile(req.userId);
+  if(!me?.profileComplete)return fail(res,409,'Finish your profile first.');
+  const active=await currentProject(req.userId);
+  if(active){
+    return res.json({
+      teams:[],
+      stats:{
+        onActiveProject:true,
+        totalActiveTeams:0,
+        matchedCount:0,
+        hiddenByTeamProhibited:0,
+        hiddenByUserProhibitsRequired:0,
+        hiddenByUserProhibitsOffered:0,
+        hiddenByNoMutualFit:0
+      }
+    });
+  }
+  const [allTeams,myReqRes]=await Promise.all([
+    loadActiveTeams(),
+    supabase
+      .from('join_requests')
+      .select('id,project_id,status')
+      .eq('candidate_id',req.userId)
+      .eq('status','voting')
+  ]);
+  if(myReqRes.error)throw myReqRes.error;
+  const pendingByProject=new Map((myReqRes.data||[]).map(r=>[r.project_id,r]));
+  const otherTeams=allTeams.filter(team=>!team.members.some(m=>m.id===req.userId));
+
+  const stats={
+    onActiveProject:false,
+    totalActiveTeams:otherTeams.length,
+    matchedCount:0,
+    hiddenByTeamProhibited:0,
+    hiddenByUserProhibitsRequired:0,
+    hiddenByUserProhibitsOffered:0,
+    hiddenByNoMutualFit:0
+  };
+  const suggested=[];
+  for(const team of otherTeams){
+    const result=evaluateTeamMatch(me,team.teamProfile);
+    if(!result.eligible){
+      if(result.reason==='team_prohibits_user_role')stats.hiddenByTeamProhibited+=1;
+      else if(result.reason==='user_prohibits_team_required')stats.hiddenByUserProhibitsRequired+=1;
+      else if(result.reason==='user_prohibits_team_offered')stats.hiddenByUserProhibitsOffered+=1;
+      else stats.hiddenByNoMutualFit+=1;
+      continue;
+    }
+    const pendingReq=pendingByProject.get(team.id);
+    suggested.push({
+      id:team.id,
+      name:team.name,
+      idea:team.idea,
+      status:team.status,
+      created_at:team.created_at,
+      members:team.members,
+      teamProfile:team.teamProfile,
+      match:result,
+      joinRequestStatus:pendingReq?'voting':null,
+      joinRequestId:pendingReq?.id||null
+    });
+  }
+  suggested.sort(compareTeamSuggestions);
+  stats.matchedCount=suggested.length;
+  res.json({teams:suggested,stats});
+}));
+
+app.post('/api/projects/:id/join-requests',auth,asyncRoute(async(req,res)=>{
+  const idCheck=z.string().uuid().safeParse(req.params.id);
+  if(!idCheck.success)return fail(res,400,'Invalid team ID.');
+  const me=await getProfile(req.userId);
+  if(!me?.profileComplete)return fail(res,409,'Finish your profile first.');
+  if(await currentProject(req.userId))return fail(res,409,'Finish or leave your current project before requesting to join a team.');
+  const [team]=await loadActiveTeams([idCheck.data]);
+  if(!team)return fail(res,404,'Active team not found.');
+  if(team.members.some(m=>m.id===req.userId))return fail(res,409,'You are already a member of this team.');
+
+  const check=evaluateTeamMatch(me,team.teamProfile);
+  if(check.reason==='team_prohibits_user_role'){
+    return fail(res,409,'Cannot request to join: one of your roles is prohibited by this team.');
+  }
+  if(check.reason==='user_prohibits_team_required'){
+    return fail(res,409,'Cannot request to join: you prohibit a role required by this team.');
+  }
+  if(check.reason==='user_prohibits_team_offered'){
+    return fail(res,409,'Cannot request to join: you prohibit a role offered by this team.');
+  }
+
+  const {data:existing}=await supabase
+    .from('join_requests')
+    .select('id,status')
+    .eq('project_id',idCheck.data)
+    .eq('candidate_id',req.userId)
+    .maybeSingle();
+  if(existing&&existing.status==='voting'){
+    return fail(res,409,'You already have a pending join request for this team.');
+  }
+  if(existing?.id){
+    await supabase.from('join_votes').delete().eq('request_id',existing.id);
+  }
+  const {data:jr,error}=await supabase
+    .from('join_requests')
+    .upsert({project_id:idCheck.data,candidate_id:req.userId,status:'voting'},{onConflict:'project_id,candidate_id'})
+    .select('id,project_id,candidate_id,status,created_at')
+    .single();
+  if(error)throw error;
+  res.status(201).json(jr);
+}));
+
+app.delete('/api/projects/:id/join-requests/me',auth,asyncRoute(async(req,res)=>{
+  const idCheck=z.string().uuid().safeParse(req.params.id);
+  if(!idCheck.success)return fail(res,400,'Invalid team ID.');
+  const {data:existing,error:findErr}=await supabase
+    .from('join_requests')
+    .select('id,status')
+    .eq('project_id',idCheck.data)
+    .eq('candidate_id',req.userId)
+    .eq('status','voting')
+    .maybeSingle();
+  if(findErr)throw findErr;
+  if(!existing)return fail(res,404,'No pending join request found for this team.');
+  const {error:delErr}=await supabase
+    .from('join_requests')
+    .delete()
+    .eq('id',existing.id)
+    .eq('candidate_id',req.userId)
+    .eq('status','voting');
+  if(delErr)throw delErr;
+  res.json({ok:true,id:existing.id});
+}));
+
 app.get('/api/projects/current',auth,asyncRoute(async(req,res)=>{
   const p=await currentProject(req.userId);
   if(!p)return res.json(null);
-  const {data:members,error}=await supabase
-    .from('project_members')
-    .select('profile_id,profiles(id,username,rating,completed_projects)')
-    .eq('project_id',p.id)
-    .is('left_at',null);
-  if(error)throw error;
-  res.json({...p,members:members||[]});
+  const [team]=await loadActiveTeams([p.id]);
+  if(team)return res.json(team);
+  res.json({...p,members:[],teamProfile:computeTeamProfile([])});
 }));
 
 app.get('/api/projects/:id/join-requests',auth,asyncRoute(async(req,res)=>{
@@ -935,11 +1132,15 @@ app.get('/api/projects/:id/join-requests',auth,asyncRoute(async(req,res)=>{
   if(!m)return fail(res,403,'Project members only.');
   const {data,error}=await supabase
     .from('join_requests')
-    .select('*,candidate:profiles!join_requests_candidate_id_fkey(id,username,rating,completed_projects),votes:join_votes(voter_id,approve)')
+    .select('*,votes:join_votes(voter_id,approve)')
     .eq('project_id',idCheck.data)
     .eq('status','voting');
   if(error)throw error;
-  res.json(data||[]);
+  const rows=data||[];
+  const candidateIds=[...new Set(rows.map(r=>r.candidate_id).filter(Boolean))];
+  const profiles=await publicProfiles(candidateIds);
+  const byId=new Map(profiles.map(p=>[p.id,p]));
+  res.json(rows.map(r=>({...r,candidateProfile:byId.get(r.candidate_id)||null})));
 }));
 
 app.post('/api/projects/:id/join-requests/:requestId/vote',auth,asyncRoute(async(req,res)=>{
@@ -1002,8 +1203,9 @@ app.post('/api/projects/:id/resolve-join-vote',auth,asyncRoute(async(req,res)=>{
   if(winner.yes<=members.length/2)return fail(res,409,'No candidate has majority approval yet.');
   await supabase.from('join_requests').update({status:'selected'}).eq('id',winner.id);
   for(const r of ranked.slice(1))await supabase.from('join_requests').update({status:'not_selected'}).eq('id',r.id);
-  await supabase.from('project_members').upsert({project_id:projectId.data,profile_id:winner.candidate_id},{onConflict:'project_id,profile_id'});
-  res.json({selected:winner.c});
+  await supabase.from('project_members').upsert({project_id:projectId.data,profile_id:winner.candidate_id,left_at:null},{onConflict:'project_id,profile_id'});
+  const updatedTeam=await syncTeamSnapshot(projectId.data).catch(()=>null);
+  res.json({selected:winner.c,team:updatedTeam});
 }));
 
 app.post('/api/projects/:id/leave',auth,asyncRoute(async(req,res)=>{
@@ -1032,6 +1234,8 @@ app.post('/api/projects/:id/leave',auth,asyncRoute(async(req,res)=>{
   if(!remaining?.length){
     status='dissolved';
     await supabase.from('projects').update({status,completed_at:new Date().toISOString()}).eq('id',projectId.data);
+  }else{
+    await syncTeamSnapshot(projectId.data).catch(()=>{});
   }
   await refreshRating(req.userId);
   res.json({status,ratingsOpen:true});

@@ -38,6 +38,10 @@ create table if not exists public.projects (
   idea text not null default '',
   status text not null default 'active' check (status in ('active','completed','dissolved')),
   created_by uuid not null references public.profiles(id),
+  offered_roles jsonb not null default '[]'::jsonb,
+  required_roles jsonb not null default '[]'::jsonb,
+  optional_roles jsonb not null default '[]'::jsonb,
+  prohibited_roles jsonb not null default '[]'::jsonb,
   created_at timestamptz not null default now(),
   completed_at timestamptz
 );
