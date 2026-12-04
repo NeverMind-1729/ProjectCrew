@@ -5,7 +5,7 @@ create table if not exists public.profiles (
   id uuid primary key default gen_random_uuid(),
   username text not null,
   username_key text generated always as (lower(trim(username))) stored unique,
-  password_hash text not null,
+  password_hash text not null default 'supabase-auth',
   about text not null default '',
   profile_complete boolean not null default false,
   rating numeric(3,2) not null default 4.20,
@@ -17,14 +17,14 @@ create table if not exists public.skills (
   id uuid primary key default gen_random_uuid(),
   profile_id uuid not null references public.profiles(id) on delete cascade,
   role text not null,
-  specializations text[] not null default '{}',
+  self_rating integer not null default 3 check (self_rating between 1 and 5),
   unique(profile_id, role)
 );
 create table if not exists public.requirements (
   id uuid primary key default gen_random_uuid(),
   profile_id uuid not null references public.profiles(id) on delete cascade,
   role text not null,
-  specializations text[] not null default '{}',
+  min_rating integer not null default 1 check (min_rating between 1 and 5),
   unique(profile_id, role)
 );
 
