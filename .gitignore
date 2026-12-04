@@ -1,18 +1,5 @@
-# Secrets & Environment Variables (NEVER COMMIT)
-.env
-.env.*
-!.env.example
-*.pem
-*.key
-
-# Dependencies
 node_modules/
-client/node_modules/
-server/node_modules/
-
-# Build & Logs
-dist/
-build/
+client/dist/
+server/.env
+.env
 *.log
-npm-debug.log*
-.DS_Store

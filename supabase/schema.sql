@@ -1,0 +1,127 @@
+-- ProjectCrew starter schema. Apply in Supabase SQL Editor.
+create extension if not exists pgcrypto;
+
+create table if not exists public.profiles (
+  id uuid primary key default gen_random_uuid(),
+  username text not null,
+  username_key text generated always as (lower(trim(username))) stored unique,
+  password_hash text not null,
+  about text not null default '',
+  profile_complete boolean not null default false,
+  rating numeric(3,2) not null default 4.20,
+  completed_projects integer not null default 0,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.skills (
+  id uuid primary key default gen_random_uuid(),
+  profile_id uuid not null references public.profiles(id) on delete cascade,
+  role text not null,
+  specializations text[] not null default '{}',
+  unique(profile_id, role)
+);
+create table if not exists public.requirements (
+  id uuid primary key default gen_random_uuid(),
+  profile_id uuid not null references public.profiles(id) on delete cascade,
+  role text not null,
+  specializations text[] not null default '{}',
+  unique(profile_id, role)
+);
+
+create table if not exists public.projects (
+  id uuid primary key default gen_random_uuid(),
+  name text not null,
+  idea text not null default '',
+  status text not null default 'active' check (status in ('active','completed','dissolved')),
+  created_by uuid not null references public.profiles(id),
+  created_at timestamptz not null default now(),
+  completed_at timestamptz
+);
+create table if not exists public.project_members (
+  project_id uuid not null references public.projects(id) on delete cascade,
+  profile_id uuid not null references public.profiles(id) on delete cascade,
+  joined_at timestamptz not null default now(),
+  left_at timestamptz,
+  primary key(project_id, profile_id)
+);
+create index if not exists project_members_active_profile on public.project_members(profile_id) where left_at is null;
+
+create table if not exists public.invites (
+  id uuid primary key default gen_random_uuid(),
+  sender_id uuid not null references public.profiles(id) on delete cascade,
+  recipient_id uuid not null references public.profiles(id) on delete cascade,
+  project_id uuid references public.projects(id) on delete cascade,
+  idea text not null default '',
+  source text not null check (source in ('suggestion','search','team')),
+  status text not null default 'pending' check (status in ('pending','accepted','chat_only','passed','expired')),
+  created_at timestamptz not null default now(),
+  responded_at timestamptz,
+  check(sender_id <> recipient_id)
+);
+create index if not exists invites_recipient_status on public.invites(recipient_id,status,created_at desc);
+
+create table if not exists public.join_requests (
+  id uuid primary key default gen_random_uuid(),
+  project_id uuid not null references public.projects(id) on delete cascade,
+  candidate_id uuid not null references public.profiles(id) on delete cascade,
+  status text not null default 'voting' check (status in ('voting','selected','not_selected','candidate_declined')),
+  created_at timestamptz not null default now(),
+  unique(project_id,candidate_id)
+);
+create table if not exists public.join_votes (
+  request_id uuid not null references public.join_requests(id) on delete cascade,
+  voter_id uuid not null references public.profiles(id) on delete cascade,
+  approve boolean not null,
+  created_at timestamptz not null default now(),
+  primary key(request_id,voter_id)
+);
+
+create table if not exists public.project_ratings (
+  id uuid primary key default gen_random_uuid(),
+  project_id uuid not null references public.projects(id) on delete cascade,
+  rater_id uuid not null references public.profiles(id) on delete cascade,
+  rated_id uuid not null references public.profiles(id) on delete cascade,
+  score integer not null check(score between 1 and 5),
+  created_at timestamptz not null default now(),
+  unique(project_id,rater_id,rated_id),
+  check(rater_id <> rated_id)
+);
+create index if not exists project_ratings_rated on public.project_ratings(rated_id);
+
+create table if not exists public.reports (
+  id uuid primary key default gen_random_uuid(),
+  reporter_id uuid not null references public.profiles(id) on delete cascade,
+  reported_id uuid not null references public.profiles(id) on delete cascade,
+  reason text not null,
+  created_at timestamptz not null default now(),
+  check(reporter_id <> reported_id)
+);
+
+-- The API uses SUPABASE_SERVICE_ROLE_KEY server-side and enforces access in Node.
+-- Never put the service key in Vite/client variables. Keep RLS enabled for any direct client use.
+alter table public.profiles enable row level security;
+alter table public.skills enable row level security;
+alter table public.requirements enable row level security;
+alter table public.projects enable row level security;
+alter table public.project_members enable row level security;
+alter table public.invites enable row level security;
+alter table public.join_requests enable row level security;
+alter table public.join_votes enable row level security;
+alter table public.project_ratings enable row level security;
+alter table public.reports enable row level security;
+
+-- Keep a 4.2 baseline until three project participations have ended; then average each ended project's teammate scores.
+create or replace function public.refresh_profile_rating(target uuid)
+returns void language plpgsql security definer set search_path=public as $$
+declare n integer; avg_score numeric;
+begin
+  with project_averages as (
+    select p.id, avg(r.score)::numeric as project_rating
+    from public.projects p
+    join public.project_members pm on pm.project_id=p.id and pm.profile_id=target
+    left join public.project_ratings r on r.project_id=p.id and r.rated_id=target
+    where p.status in ('completed','dissolved') or pm.left_at is not null
+    group by p.id
+  ) select count(*), avg(project_rating) into n,avg_score from project_averages;
+  update public.profiles set completed_projects=n, rating=case when n >= 3 and avg_score is not null then round(avg_score,2) else 4.20 end where id=target;
+end $$;
