@@ -50,6 +50,7 @@ create table if not exists public.project_members (
   profile_id uuid not null references public.profiles(id) on delete cascade,
   joined_at timestamptz not null default now(),
   left_at timestamptz,
+  left_reason text check (left_reason in ('left','kicked')),
   primary key(project_id, profile_id)
 );
 create index if not exists project_members_active_profile on public.project_members(profile_id) where left_at is null;
@@ -94,6 +95,35 @@ create table if not exists public.project_messages (
 );
 create index if not exists project_messages_project_created on public.project_messages(project_id,created_at asc);
 
+create table if not exists public.project_close_votes (
+  project_id uuid not null references public.projects(id) on delete cascade,
+  voter_id uuid not null references public.profiles(id) on delete cascade,
+  mode text not null check (mode in ('completed','dissolved')),
+  created_at timestamptz not null default now(),
+  primary key(project_id,voter_id)
+);
+
+create table if not exists public.project_kick_proposals (
+  id uuid primary key default gen_random_uuid(),
+  project_id uuid not null references public.projects(id) on delete cascade,
+  target_id uuid not null references public.profiles(id) on delete cascade,
+  initiated_by uuid not null references public.profiles(id) on delete cascade,
+  reason text not null default '',
+  status text not null default 'voting' check (status in ('voting','passed','rejected','cancelled')),
+  created_at timestamptz not null default now(),
+  resolved_at timestamptz,
+  check(target_id <> initiated_by)
+);
+create index if not exists project_kick_proposals_project_status on public.project_kick_proposals(project_id,status);
+
+create table if not exists public.project_kick_votes (
+  proposal_id uuid not null references public.project_kick_proposals(id) on delete cascade,
+  voter_id uuid not null references public.profiles(id) on delete cascade,
+  approve boolean not null,
+  created_at timestamptz not null default now(),
+  primary key(proposal_id,voter_id)
+);
+
 create table if not exists public.project_ratings (
   id uuid primary key default gen_random_uuid(),
   project_id uuid not null references public.projects(id) on delete cascade,
@@ -126,6 +156,9 @@ alter table public.invites enable row level security;
 alter table public.join_requests enable row level security;
 alter table public.join_votes enable row level security;
 alter table public.project_messages enable row level security;
+alter table public.project_close_votes enable row level security;
+alter table public.project_kick_proposals enable row level security;
+alter table public.project_kick_votes enable row level security;
 alter table public.project_ratings enable row level security;
 alter table public.reports enable row level security;
 

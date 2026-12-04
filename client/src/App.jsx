@@ -2,6 +2,13 @@ import {useEffect,useId,useMemo,useRef,useState} from 'react';
 import {api,setToken} from './api.js';
 import {ROLE_CATEGORIES,ROLE_ENTRIES} from './roles.js';
 import {computeTeamProfile,evaluateTeamMatch,compareTeamSuggestions} from './teamMatching.js';
+import {
+ classifyRatingTargets,
+ kickVoteThreshold,
+ evaluateKickTally,
+ evaluateCloseVotes,
+ formatOverlapDuration
+} from './projectGovernance.js';
 
 const SKILL_LEVELS={
  1:'Beginner',
@@ -25,6 +32,13 @@ const formatChatTime=iso=>{
  return sameDay
   ? d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})
   : d.toLocaleDateString([],{month:'short',day:'numeric'})+' · '+d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
+};
+
+const formatTenureStamp=iso=>{
+ if(!iso)return 'now';
+ const d=new Date(iso);
+ if(Number.isNaN(d.getTime()))return '';
+ return d.toLocaleDateString([],{month:'short',day:'numeric'})+', '+d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
 };
 
 const normalizeSkills=list=>Array.isArray(list)
@@ -1018,8 +1032,19 @@ export default function App(){
  const [chatSending,setChatSending]=useState(false);
  const [chatError,setChatError]=useState('');
  const [chatPersisted,setChatPersisted]=useState(null);
+ const [closeVoteBusy,setCloseVoteBusy]=useState(false);
+ const [kickTarget,setKickTarget]=useState(null);
+ const [kickReason,setKickReason]=useState('');
+ const [kickBusyId,setKickBusyId]=useState(null);
+ const [leaveBusy,setLeaveBusy]=useState(false);
+ const [ratingBusy,setRatingBusy]=useState(false);
+ const [historyLoading,setHistoryLoading]=useState(false);
  const chatLogRef=useRef(null);
  const inlineChatLogRef=useRef(null);
+ const activeProjectSnapshotRef=useRef(null);
+ const handledClosedIdsRef=useRef(new Set());
+ const viewRef=useRef(view);
+ useEffect(()=>{viewRef.current=view;},[view]);
 
  const notify=text=>{setNotice(text);setTimeout(()=>setNotice(''),3500)};
 
@@ -1117,6 +1142,12 @@ export default function App(){
   setServerSuggestions(null);
   setServerTeamSuggestions(null);
   setSelectedTeam(null);
+  setKickTarget(null);
+  setKickReason('');
+  setRatingProject(null);
+  setRatingDraft({});
+  activeProjectSnapshotRef.current=null;
+  handledClosedIdsRef.current=new Set();
   setDraft({
    about:normalized.about||'',
    skills:normalized.skills||[],
@@ -1152,26 +1183,150 @@ export default function App(){
  },[token,refreshToken,expiresAt]);
 
  const normalizeTeamMembers=rawMembers=>(rawMembers||[]).map(m=>{
+  const tenure={
+   joinedAt:m?.joinedAt??m?.joined_at??null,
+   leftAt:m?.leftAt??m?.left_at??null,
+   leftReason:m?.leftReason??m?.left_reason??null,
+   overlapStart:m?.overlapStart??null,
+   overlapEnd:m?.overlapEnd??null,
+   overlapDurationMs:m?.overlapDurationMs??0
+  };
   if(m?.skills||m?.username){
-   return normalizePerson(m);
+   return {...normalizePerson(m),...tenure};
   }
   const profile=m?.profiles||{};
   const fallback=people.find(x=>x.id===m?.profile_id)||{};
-  return normalizePerson({
-   ...fallback,
-   id:m?.profile_id||profile.id,
-   username:profile.username||fallback.username||'Member',
-   rating:Number(profile.rating||fallback.rating||0),
-   completedProjects:profile.completed_projects??fallback.completedProjects??0
-  });
+  return {
+   ...normalizePerson({
+    ...fallback,
+    id:m?.profile_id||profile.id,
+    username:profile.username||fallback.username||'Member',
+    rating:Number(profile.rating||fallback.rating||0),
+    completedProjects:profile.completed_projects??fallback.completedProjects??0
+   }),
+   ...tenure
+  };
  }).filter(Boolean);
+
+ const normalizeHistoryProject=raw=>{
+  if(!raw)return null;
+  const members=normalizeTeamMembers(raw.members);
+  const allMembers=normalizeTeamMembers(raw.allMembers?.length?raw.allMembers:raw.members);
+  const ratableMembers=normalizeTeamMembers(raw.ratableMembers||[]);
+  const nonOverlappingMembers=normalizeTeamMembers(raw.nonOverlappingMembers||[]);
+  return {
+   ...raw,
+   members,
+   allMembers,
+   teamProfile:raw.teamProfile||computeTeamProfile(members),
+   ratableMembers,
+   nonOverlappingMembers,
+   myRatings:raw.myRatings||{},
+   myMembership:raw.myMembership||null,
+   leftMemberIds:raw.leftMemberIds||allMembers.filter(m=>Boolean(m.leftAt)).map(m=>m.id),
+   pendingRatingCount:raw.pendingRatingCount??ratableMembers.filter(t=>!(raw.myRatings||{})[t.id]).length
+  };
+ };
+
+ const loadProjectHistory=async(activeToken=token,silent=false)=>{
+  if(!activeToken)return [];
+  if(!silent)setHistoryLoading(true);
+  try{
+   const data=await api('/projects/history',{token:activeToken});
+   const list=(data?.projects||[]).map(normalizeHistoryProject).filter(Boolean);
+   setProjects(prev=>{
+    const prevById=new Map(prev.map(p=>[p.id,p]));
+    return list.map(item=>{
+     const old=prevById.get(item.id);
+     if(item.status==='active'&&!item.myMembership?.leftAt&&old){
+      return {
+       ...item,
+       joinRequests:old.joinRequests||[],
+       votes:old.votes||{},
+       closeVote:old.closeVote||item.closeVote,
+       kickProposals:old.kickProposals||item.kickProposals||[],
+       kickThreshold:old.kickThreshold||item.kickThreshold
+      };
+     }
+     return item;
+    });
+   });
+   return list;
+  }catch{
+   return [];
+  }finally{
+   if(!silent)setHistoryLoading(false);
+  }
+ };
+
+ const openRatingsForProject=proj=>{
+  if(!proj)return;
+  const prefill={};
+  for(const [rid,score] of Object.entries(proj.myRatings||{})){
+   if(score)prefill[rid]=String(score);
+  }
+  setRatingProject(proj);
+  setRatingDraft(prefill);
+  setModal('ratings');
+ };
+
+ const handleRemoteProjectEnded=async(prevSnapshot,activeToken=token)=>{
+  if(!prevSnapshot?.id||!activeToken)return;
+  if(handledClosedIdsRef.current.has(prevSnapshot.id))return;
+  handledClosedIdsRef.current.add(prevSnapshot.id);
+  activeProjectSnapshotRef.current=null;
+
+  // Immediately drop active status locally so UI switches out right away
+  setProjects(prev=>prev.map(p=>p.id===prevSnapshot.id?{...p,status:p.status==='active'?'completed':p.status,leftMemberIds:[...new Set([...(p.leftMemberIds||[]),user?.id].filter(Boolean))]}:p));
+  setThreads(prev=>prev.filter(t=>t.projectId!==prevSnapshot.id&&t.id!=='chat-'+prevSnapshot.id));
+  setSelectedThread(curr=>curr==='chat-'+prevSnapshot.id?null:curr);
+  setModal(curr=>['nominate','kick','leaveConfirm','invite'].includes(curr)?'':curr);
+  setKickTarget(null);
+
+  const [historyList,freshMe]=await Promise.all([
+   loadProjectHistory(activeToken,true),
+   api('/me',{token:activeToken}).catch(()=>null)
+  ]);
+  if(freshMe)setUser(normalizePerson(freshMe));
+  const ended=historyList.find(p=>p.id===prevSnapshot.id)||null;
+  const label=ended?.name||prevSnapshot.name||'Your project';
+
+  if(viewRef.current==='project'||viewRef.current==='messages'){
+   setView('projects');
+  }
+  if(ended?.myMembership?.leftReason==='kicked'){
+   notify(`You were removed from "${label}" by a 3/5 majority team vote.`);
+  }else if(ended?.status==='dissolved'){
+   notify(`"${label}" was dissolved by team vote. Ratings are now open.`);
+  }else{
+   notify(`"${label}" was completed by unanimous team vote! Ratings are now open.`);
+  }
+
+  if(ended&&(ended.ratableMembers||[]).some(t=>!(ended.myRatings||{})[t.id])){
+   openRatingsForProject(ended);
+  }
+  loadTeamSuggestions(activeToken,true);
+ };
 
  const loadCurrentProject=async(activeToken=token)=>{
   if(!activeToken)return null;
   try{
    const raw=await api('/projects/current',{token:activeToken});
-   if(!raw)return null;
+   if(!raw){
+    const prev=activeProjectSnapshotRef.current;
+    if(prev?.id){
+     await handleRemoteProjectEnded(prev,activeToken);
+    }
+    return null;
+   }
+   if(activeProjectSnapshotRef.current?.id&&activeProjectSnapshotRef.current.id!==raw.id){
+    handledClosedIdsRef.current.delete(raw.id);
+   }
+   activeProjectSnapshotRef.current={id:raw.id,name:raw.name};
    const members=normalizeTeamMembers(raw.members);
+   const allMembers=normalizeTeamMembers(raw.allMembers?.length?raw.allMembers:raw.members);
+   const ratableMembers=normalizeTeamMembers(raw.ratableMembers||[]);
+   const nonOverlappingMembers=normalizeTeamMembers(raw.nonOverlappingMembers||[]);
    const teamProfile=raw.teamProfile||computeTeamProfile(members);
    let joinRequests=[];
    let votes={};
@@ -1192,7 +1347,26 @@ export default function App(){
     });
     votes=Object.fromEntries((rows||[]).map(r=>[r.id,Object.fromEntries((r.votes||[]).map(v=>[v.voter_id,v.approve]))]));
    }catch{}
-   const active={...raw,name:raw.name,idea:raw.idea,status:raw.status,members,teamProfile,joinRequests,votes};
+   const active={
+    ...raw,
+    name:raw.name,
+    idea:raw.idea,
+    status:raw.status,
+    members,
+    allMembers,
+    teamProfile,
+    ratableMembers,
+    nonOverlappingMembers,
+    myRatings:raw.myRatings||{},
+    myMembership:raw.myMembership||null,
+    leftMemberIds:allMembers.filter(m=>Boolean(m.leftAt)).map(m=>m.id),
+    pendingRatingCount:ratableMembers.filter(t=>!(raw.myRatings||{})[t.id]).length,
+    closeVote:raw.closeVote||evaluateCloseVotes({},members.map(m=>m.id)),
+    kickProposals:Array.isArray(raw.kickProposals)?raw.kickProposals:[],
+    kickThreshold:raw.kickThreshold||kickVoteThreshold(members.length),
+    joinRequests,
+    votes
+   };
    setProjects(prev=>[active,...prev.filter(x=>x.id!==active.id)]);
    setThreads(prev=>{
     const chatId='chat-'+active.id;
@@ -1213,11 +1387,20 @@ export default function App(){
   if(!silent)setChatLoading(true);
   try{
    const data=await api('/projects/'+projectId+'/messages?limit=150',{token:activeToken});
+   if(data?.projectStatus&&data.projectStatus!=='active'){
+    const snap=activeProjectSnapshotRef.current||{id:projectId,name:'Your project'};
+    await handleRemoteProjectEnded(snap,activeToken);
+    return;
+   }
    const list=Array.isArray(data?.messages)?data.messages:[];
    setProjectMessagesById(prev=>({...prev,[projectId]:list}));
    if(typeof data?.persisted==='boolean')setChatPersisted(data.persisted);
    setChatError('');
   }catch(err){
+   if(err?.status===403&&activeProjectSnapshotRef.current?.id===projectId){
+    await handleRemoteProjectEnded(activeProjectSnapshotRef.current,activeToken);
+    return;
+   }
    if(!silent)setChatError(err.message||'Could not load project messages.');
   }finally{
    if(!silent)setChatLoading(false);
@@ -1251,7 +1434,7 @@ export default function App(){
  useEffect(()=>{
   if(!token||!user)return;
   loadInvites(token,user,true);
-  loadCurrentProject(token);
+  loadProjectHistory(token,true).then(()=>loadCurrentProject(token));
   if(user.profileComplete){
    loadTeamSuggestions(token,true);
   }
@@ -1412,6 +1595,12 @@ export default function App(){
   setProjectMessagesById({});
   setChatError('');
   setChatPersisted(null);
+  setKickTarget(null);
+  setKickReason('');
+  setRatingProject(null);
+  setRatingDraft({});
+  activeProjectSnapshotRef.current=null;
+  handledClosedIdsRef.current=new Set();
   setMessage('');
   setPassword('');
   setAuthFeedback(null);
@@ -1512,6 +1701,12 @@ export default function App(){
   }
  },[project?.id,project?.members?.length,project?.name,view,selectedThread]);
 
+ useEffect(()=>{
+  if(token&&view==='projects'){
+   loadProjectHistory(token);
+  }
+ },[token,view]);
+
  // Poll live active project chat messages while viewing Messages or My project
  useEffect(()=>{
   if(!token||!project?.id)return;
@@ -1521,12 +1716,13 @@ export default function App(){
   return()=>clearInterval(timer);
  },[token,project?.id,view]);
 
- // Silently refresh voting queue & roster while viewing My project
+ // Global real-time sync while on an active project so closure, kick votes, finish votes, and join votes update everyone immediately
  useEffect(()=>{
-  if(!token||!project?.id||view!=='project')return;
-  const timer=setInterval(()=>loadCurrentProject(token),6000);
+  if(!token||!project?.id)return;
+  activeProjectSnapshotRef.current={id:project.id,name:project.name};
+  const timer=setInterval(()=>loadCurrentProject(token),2500);
   return()=>clearInterval(timer);
- },[token,project?.id,view]);
+ },[token,project?.id]);
 
  const demoTeamResult=useMemo(()=>{
   if(token||!user)return {teams:[],stats:null};
@@ -1990,58 +2186,403 @@ export default function App(){
   scrollChatToBottom(chatLogRef);
  };
 
- const leaveProject=async()=>{
-  if(!project)return;
-  let result=null;
-  if(token){try{result=await api('/projects/'+project.id+'/leave',{method:'POST',token,body:{}});}catch(err){return notify(err.message||'Could not leave this project.');}}
-  const updated={...project,leftMemberIds:[...(project.leftMemberIds||[]),user.id],status:result?.status||project.status};
-  setProjects(prev=>prev.map(p=>p.id===project.id?updated:p));
-  setRatingProject(updated);
-  setRatingDraft({});
-  setModal('ratings');
+ const computeDemoRatingClassification=proj=>{
+  if(!proj||!user)return {ratable:[],nonOverlapping:[],stillActiveTogether:[]};
+  const fallbackJoin=proj.created_at||(proj.createdAt?new Date(proj.createdAt).toISOString():new Date(Date.now()-60000).toISOString());
+  const source=proj.allMembers?.length?proj.allMembers:(proj.members||[]);
+  const withDates=source.map(m=>({
+   ...m,
+   joinedAt:m.joinedAt||m.joined_at||fallbackJoin,
+   leftAt:m.leftAt||m.left_at||null
+  }));
+  const mine=withDates.find(m=>m.id===user.id);
+  if(!mine)return {ratable:[],nonOverlapping:[],stillActiveTogether:[]};
+  const endedIso=proj.completed_at||(proj.finishedAt?new Date(proj.finishedAt).toISOString():null);
+  return classifyRatingTargets(mine,withDates,proj.status,endedIso);
  };
 
- const finishProject=async(status='completed')=>{
-  if(!project)return;
-  if(token){try{await api('/projects/'+project.id+'/finish',{method:'POST',token,body:{status}});}catch(err){return notify(err.message||'Could not finish project.');}}
-  const done={...project,status,finishedAt:Date.now()};
-  setProjects(prev=>prev.map(p=>p.id===project.id?done:p));
-  setRatingProject(done);
-  setRatingDraft({});
-  setModal('ratings');
+ const leaveProject=async()=>{
+  if(!project||leaveBusy)return;
+  setLeaveBusy(true);
+  try{
+   const leavingId=project.id;
+   const leavingName=project.name;
+   if(token){
+    handledClosedIdsRef.current.add(leavingId);
+    activeProjectSnapshotRef.current=null;
+    const result=await api('/projects/'+leavingId+'/leave',{method:'POST',token,body:{}});
+    setThreads(prev=>prev.filter(t=>t.projectId!==leavingId&&t.id!=='chat-'+leavingId));
+    setSelectedThread(curr=>curr==='chat-'+leavingId?null:curr);
+    const historyList=await loadProjectHistory(token,true);
+    const freshMe=await api('/me',{token}).catch(()=>null);
+    if(freshMe)setUser(normalizePerson(freshMe));
+    const ended=result?.project?normalizeHistoryProject(result.project):(historyList.find(p=>p.id===leavingId)||null);
+    setModal('');
+    setView('projects');
+    notify(result?.closed
+     ? `You left "${leavingName}". The project has now closed.`
+     : `You left "${leavingName}". You can rate teammates whose time overlapped with yours.`);
+    if(ended&&(ended.ratableMembers||[]).length){
+     openRatingsForProject(ended);
+    }
+    loadTeamSuggestions(token,true);
+    return;
+   }
+   // Demo mode leave anytime with chronological leftAt stamp
+   const nowIso=new Date().toISOString();
+   const baseJoin=project.created_at||(project.createdAt?new Date(project.createdAt).toISOString():new Date(Date.now()-60000).toISOString());
+   const allBase=(project.allMembers?.length?project.allMembers:project.members).map(m=>({
+    ...m,
+    joinedAt:m.joinedAt||baseJoin,
+    leftAt:m.id===user.id?nowIso:(m.leftAt||null),
+    leftReason:m.id===user.id?'left':(m.leftReason||null)
+   }));
+   const remaining=allBase.filter(m=>!m.leftAt);
+   const nextStatus=remaining.length?project.status:'dissolved';
+   const updated={
+    ...project,
+    status:nextStatus,
+    completed_at:nextStatus!=='active'?nowIso:(project.completed_at||null),
+    members:remaining,
+    allMembers:allBase,
+    leftMemberIds:[...new Set([...(project.leftMemberIds||[]),user.id])],
+    myMembership:{joinedAt:allBase.find(m=>m.id===user.id)?.joinedAt||baseJoin,leftAt:nowIso,leftReason:'left'}
+   };
+   const cls=computeDemoRatingClassification(updated);
+   updated.ratableMembers=cls.ratable;
+   updated.nonOverlappingMembers=cls.nonOverlapping;
+   setProjects(prev=>prev.map(p=>p.id===leavingId?updated:p));
+   appendDemoProjectSystemMessage(leavingId,`${user.username} left the team.`);
+   setModal('');
+   setView('projects');
+   notify(`You left "${leavingName}".`);
+   if(cls.ratable.length)openRatingsForProject(updated);
+  }catch(err){
+   handledClosedIdsRef.current.delete(project?.id);
+   notify(err.message||'Could not leave this project.');
+  }finally{
+   setLeaveBusy(false);
+  }
  };
+
+ const applyDemoCloseVote=(voterId,mode)=>{
+  if(!project)return;
+  const activeIds=project.members.map(m=>m.id);
+  const prevVotes={...(project.closeVote?.votes||{})};
+  if(mode==='cancel')delete prevVotes[voterId];
+  else prevVotes[voterId]=mode;
+  const closeVote=evaluateCloseVotes(prevVotes,activeIds);
+  const voterName=project.members.find(m=>m.id===voterId)?.username||'Member';
+  if(closeVote.closedMode){
+   const nowIso=new Date().toISOString();
+   const baseJoin=project.created_at||(project.createdAt?new Date(project.createdAt).toISOString():new Date(Date.now()-60000).toISOString());
+   const allMembers=(project.allMembers?.length?project.allMembers:project.members).map(m=>({...m,joinedAt:m.joinedAt||baseJoin}));
+   const done={
+    ...project,
+    status:closeVote.closedMode,
+    completed_at:nowIso,
+    finishedAt:Date.now(),
+    allMembers,
+    closeVote,
+    kickProposals:[]
+   };
+   const cls=computeDemoRatingClassification(done);
+   done.ratableMembers=cls.ratable;
+   done.nonOverlappingMembers=cls.nonOverlapping;
+   setProjects(prev=>prev.map(p=>p.id===project.id?done:p));
+   appendDemoProjectSystemMessage(project.id,`All members voted to ${closeVote.closedMode==='completed'?'finish':'dissolve'}. Project closed for everyone!`);
+   setView('projects');
+   notify(`Unanimous vote reached! "${project.name}" is now ${closeVote.closedMode}.`);
+   if(cls.ratable.length)openRatingsForProject(done);
+   return;
+  }
+  setProjects(prev=>prev.map(p=>p.id===project.id?{...p,closeVote}:p));
+  if(mode==='cancel'){
+   appendDemoProjectSystemMessage(project.id,`${voterName} withdrew their closure vote.`);
+   notify('Closure vote withdrawn.');
+  }else{
+   const cnt=mode==='completed'?closeVote.completedCount:closeVote.dissolvedCount;
+   appendDemoProjectSystemMessage(project.id,`${voterName} voted to ${mode==='completed'?'finish':'dissolve'} (${cnt}/${closeVote.total}).`);
+   notify(`Vote recorded: ${cnt}/${closeVote.total} unanimous votes to ${mode==='completed'?'finish':'dissolve'}.`);
+  }
+ };
+
+ const castFinishVote=async mode=>{
+  if(!project||closeVoteBusy)return;
+  const currentMine=project.closeVote?.votes?.[user.id]||null;
+  const nextMode=mode==='cancel'||currentMine===mode?'cancel':mode;
+  if(!token){
+   applyDemoCloseVote(user.id,nextMode);
+   return;
+  }
+  setCloseVoteBusy(true);
+  try{
+   const res=await api('/projects/'+project.id+'/finish-vote',{method:'POST',token,body:{mode:nextMode}});
+   if(res?.closed){
+    handledClosedIdsRef.current.add(project.id);
+    activeProjectSnapshotRef.current=null;
+    setThreads(prev=>prev.filter(t=>t.projectId!==project.id&&t.id!=='chat-'+project.id));
+    setSelectedThread(curr=>curr==='chat-'+project.id?null:curr);
+    const historyList=await loadProjectHistory(token,true);
+    const freshMe=await api('/me',{token}).catch(()=>null);
+    if(freshMe)setUser(normalizePerson(freshMe));
+    const ended=res.project?normalizeHistoryProject(res.project):(historyList.find(p=>p.id===project.id)||null);
+    setView('projects');
+    notify(`Unanimous vote reached! "${project.name}" is now ${res.status} for everyone.`);
+    if(ended&&(ended.ratableMembers||[]).length){
+     openRatingsForProject(ended);
+    }
+    loadTeamSuggestions(token,true);
+    return;
+   }
+   setProjects(prev=>prev.map(p=>p.id===project.id?{...p,closeVote:res.closeVote||p.closeVote}:p));
+   loadProjectMessages(project.id,token,true);
+   if(nextMode==='cancel'){
+    notify('Your closure vote was withdrawn.');
+   }else{
+    const cnt=nextMode==='completed'?(res.closeVote?.completedCount||1):(res.closeVote?.dissolvedCount||1);
+    const tot=res.closeVote?.total||project.members.length;
+    notify(`Voted to ${nextMode==='completed'?'finish':'dissolve'} (${cnt}/${tot}). Project closes automatically when everyone agrees.`);
+   }
+  }catch(err){
+   notify(err.message||'Could not update your vote.');
+  }finally{
+   setCloseVoteBusy(false);
+  }
+ };
+
+ const openKickModal=member=>{
+  if(!project||!member||member.id===user.id)return;
+  const threshold=kickVoteThreshold(project.members.length);
+  if(!threshold.possible){
+   return notify('A 3/5 removal vote requires at least 3 active members. On a smaller team, leave anytime or vote to dissolve.');
+  }
+  if((project.kickProposals||[]).some(k=>k.targetId===member.id&&k.status==='voting')){
+   return notify(`A removal vote for ${member.username} is already active.`);
+  }
+  setKickTarget(member);
+  setKickReason('');
+  setModal('kick');
+ };
+
+ const startKickVote=async()=>{
+  if(!project||!kickTarget)return;
+  const cleanReason=kickReason.trim();
+  if(!token){
+   const activeIds=project.members.map(m=>m.id);
+   const votes={[user.id]:true};
+   const tally=evaluateKickTally(votes,activeIds,kickTarget.id);
+   const prop={
+    id:crypto.randomUUID(),
+    projectId:project.id,
+    targetId:kickTarget.id,
+    targetProfile:kickTarget,
+    initiatedBy:user.id,
+    initiatorName:user.username,
+    reason:cleanReason,
+    status:'voting',
+    createdAt:new Date().toISOString(),
+    votes,
+    tally
+   };
+   setProjects(prev=>prev.map(p=>p.id===project.id?{...p,kickProposals:[...(p.kickProposals||[]),prop]}:p));
+   appendDemoProjectSystemMessage(project.id,`${user.username} started a 3/5 majority vote to remove ${kickTarget.username} (1/${tally.needed} yes).`);
+   setModal('');
+   setKickTarget(null);
+   setKickReason('');
+   notify(`Started 3/5 removal vote for ${prop.targetProfile.username} (needs ${tally.needed}/${tally.total} yes).`);
+   return;
+  }
+  setKickBusyId(kickTarget.id);
+  try{
+   const res=await api('/projects/'+project.id+'/kick-votes',{method:'POST',token,body:{targetId:kickTarget.id,reason:cleanReason}});
+   if(res?.proposal){
+    setProjects(prev=>prev.map(p=>p.id===project.id?{...p,kickProposals:[...(p.kickProposals||[]).filter(k=>k.id!==res.proposal.id),res.proposal]}:p));
+   }
+   loadProjectMessages(project.id,token,true);
+   const t=res?.tally;
+   setModal('');
+   setKickTarget(null);
+   setKickReason('');
+   notify(`Removal vote started (${t?.yes||1}/${t?.needed||2} yes needed for 3/5 majority).`);
+  }catch(err){
+   notify(err.message||'Could not start removal vote.');
+  }finally{
+   setKickBusyId(null);
+  }
+ };
+
+ const applyDemoKickVote=(proposalId,voterId,approve)=>{
+  if(!project)return;
+  const prop=(project.kickProposals||[]).find(k=>k.id===proposalId);
+  if(!prop||voterId===prop.targetId)return;
+  const activeIds=project.members.map(m=>m.id);
+  const nextVotes={...(prop.votes||{}),[voterId]:approve};
+  const tally=evaluateKickTally(nextVotes,activeIds,prop.targetId);
+  const targetName=prop.targetProfile?.username||'Member';
+  if(tally.outcome==='passed'){
+   const nowIso=new Date().toISOString();
+   const baseJoin=project.created_at||(project.createdAt?new Date(project.createdAt).toISOString():new Date(Date.now()-60000).toISOString());
+   const allBase=(project.allMembers?.length?project.allMembers:project.members).map(m=>({
+    ...m,
+    joinedAt:m.joinedAt||baseJoin,
+    leftAt:m.id===prop.targetId?nowIso:(m.leftAt||null),
+    leftReason:m.id===prop.targetId?'kicked':(m.leftReason||null)
+   }));
+   const nextMembers=allBase.filter(m=>!m.leftAt);
+   const nextCloseMap={...(project.closeVote?.votes||{})};
+   delete nextCloseMap[prop.targetId];
+   const nextClose=evaluateCloseVotes(nextCloseMap,nextMembers.map(m=>m.id));
+   const nextThreshold=kickVoteThreshold(nextMembers.length);
+   const updated={
+    ...project,
+    members:nextMembers,
+    allMembers:allBase,
+    teamProfile:computeTeamProfile(nextMembers),
+    leftMemberIds:[...new Set([...(project.leftMemberIds||[]),prop.targetId])],
+    closeVote:nextClose,
+    kickThreshold:nextThreshold,
+    kickProposals:nextThreshold.possible?(project.kickProposals||[]).filter(k=>k.id!==proposalId&&k.targetId!==prop.targetId):[]
+   };
+   setProjects(prev=>prev.map(p=>p.id===project.id?updated:p));
+   appendDemoProjectSystemMessage(project.id,`${targetName} was removed by 3/5 majority vote (${tally.yes}/${tally.total} yes). Team roles updated.`);
+   notify(`${targetName} was removed by 3/5 majority vote (${tally.yes}/${tally.total}).`);
+   return;
+  }
+  if(tally.outcome==='rejected'){
+   setProjects(prev=>prev.map(p=>p.id===project.id?{...p,kickProposals:(p.kickProposals||[]).filter(k=>k.id!==proposalId)}:p));
+   appendDemoProjectSystemMessage(project.id,`Removal vote for ${targetName} closed (${tally.yes}/${tally.total} yes — did not reach 3/5 majority).`);
+   notify(`Removal vote for ${targetName} did not reach 3/5 majority.`);
+   return;
+  }
+  setProjects(prev=>prev.map(p=>p.id===project.id?{
+   ...p,
+   kickProposals:(p.kickProposals||[]).map(k=>k.id===proposalId?{...k,votes:tally.votes,tally}:k)
+  }:p));
+  notify(`Vote recorded (${tally.yes}/${tally.needed} yes needed · ${tally.percent}% of team).`);
+ };
+
+ const voteKick=async(proposalId,approve)=>{
+  if(!project)return;
+  if(!token){
+   applyDemoKickVote(proposalId,user.id,approve);
+   return;
+  }
+  setKickBusyId(proposalId);
+  try{
+   const res=await api('/projects/'+project.id+'/kick-votes/'+proposalId+'/vote',{method:'POST',token,body:{approve}});
+   if(res?.outcome==='passed'){
+    notify(`${res.kicked?.username||'Member'} was removed by a 3/5 majority vote (${res.tally?.yes}/${res.tally?.total} yes).`);
+    await loadCurrentProject(token);
+    loadProjectMessages(project.id,token,true);
+    loadAvailablePeople(token,true);
+   }else if(res?.outcome==='rejected'){
+    setProjects(prev=>prev.map(p=>p.id===project.id?{...p,kickProposals:(p.kickProposals||[]).filter(k=>k.id!==proposalId)}:p));
+    loadProjectMessages(project.id,token,true);
+    notify(`Removal vote for ${res.target?.username||'member'} closed — did not reach 3/5 majority.`);
+   }else if(res?.outcome==='cancelled'){
+    setProjects(prev=>prev.map(p=>p.id===project.id?{...p,kickProposals:(p.kickProposals||[]).filter(k=>k.id!==proposalId)}:p));
+    notify('Removal vote cancelled.');
+   }else{
+    setProjects(prev=>prev.map(p=>p.id===project.id?{
+     ...p,
+     kickProposals:(p.kickProposals||[]).map(k=>k.id===proposalId?{...k,votes:res.tally?.votes||k.votes,tally:res.tally||k.tally}:k)
+    }:p));
+    notify(`Your ${approve?'Yes (kick)':'No (keep)'} vote was recorded (${res.tally?.yes}/${res.tally?.needed} yes needed).`);
+   }
+  }catch(err){
+   notify(err.message||'Could not save your vote.');
+  }finally{
+   setKickBusyId(null);
+  }
+ };
+
+ const cancelKickVote=async proposalId=>{
+  if(!project)return;
+  if(!token){
+   setProjects(prev=>prev.map(p=>p.id===project.id?{...p,kickProposals:(p.kickProposals||[]).filter(k=>k.id!==proposalId)}:p));
+   notify('Removal vote cancelled.');
+   return;
+  }
+  setKickBusyId(proposalId);
+  try{
+   await api('/projects/'+project.id+'/kick-votes/'+proposalId,{method:'DELETE',token});
+   setProjects(prev=>prev.map(p=>p.id===project.id?{...p,kickProposals:(p.kickProposals||[]).filter(k=>k.id!==proposalId)}:p));
+   loadProjectMessages(project.id,token,true);
+   notify('Removal vote cancelled.');
+  }catch(err){
+   notify(err.message||'Could not cancel removal vote.');
+  }finally{
+   setKickBusyId(null);
+  }
+ };
+
+ const ratingModalData=useMemo(()=>{
+  if(!ratingProject||!user)return {ratable:[],nonOverlapping:[],stillActiveTogether:[]};
+  if(token){
+   return {
+    ratable:ratingProject.ratableMembers||[],
+    nonOverlapping:ratingProject.nonOverlappingMembers||[],
+    stillActiveTogether:ratingProject.stillActiveTogether||[]
+   };
+  }
+  return computeDemoRatingClassification(ratingProject);
+ },[ratingProject,token,user]);
 
  const submitRatings=async()=>{
-  if(!ratingProject)return;
-  const targets=ratingProject.members.filter(m=>m.id!==user.id);
-  if(targets.some(m=>!ratingDraft[m.id]))return notify('Rate each teammate to finish.');
-  const scores=targets.map(m=>Number(ratingDraft[m.id]));
-  const projectAverage=scores.reduce((a,b)=>a+b,0)/scores.length;
-  const all=[...(user.projectScores||[]),projectAverage];
-  const count=user.completedProjects+1;
-  const selfAvg=averageSkillRating(user.skills)??numericRating(user);
-  const updated={...user,completedProjects:count,projectScores:all,rating:count<3?selfAvg:Number((all.reduce((a,b)=>a+b,0)/all.length).toFixed(2))};
-  if(token){
-   for(let i=0;i<targets.length;i++){
-    try{await api('/projects/'+ratingProject.id+'/ratings',{method:'POST',token,body:{ratedId:targets[i].id,score:scores[i]}});}catch{}
+  if(!ratingProject||ratingBusy)return;
+  const targets=ratingModalData.ratable;
+  if(!targets.length){setModal('');return;}
+  const chosen=targets.filter(m=>ratingDraft[m.id]);
+  if(!chosen.length)return notify('Select at least one rating (1–5) to submit.');
+  setRatingBusy(true);
+  try{
+   const savedMap={...(ratingProject.myRatings||{})};
+   if(token){
+    for(const t of chosen){
+     const score=Number(ratingDraft[t.id]);
+     await api('/projects/'+ratingProject.id+'/ratings',{method:'POST',token,body:{ratedId:t.id,score}});
+     savedMap[t.id]=score;
+    }
+    await loadProjectHistory(token,true);
+    if(project?.id===ratingProject.id)await loadCurrentProject(token);
+    const freshMe=await api('/me',{token}).catch(()=>null);
+    if(freshMe)setUser(normalizePerson(freshMe));
+    setModal('');
+    notify(`Saved ${chosen.length} ${chosen.length===1?'rating':'ratings'} chronologically for overlapping teammates.`);
+    return;
    }
+   for(const t of chosen)savedMap[t.id]=Number(ratingDraft[t.id]);
+   const allRated=targets.every(t=>Boolean(savedMap[t.id]));
+   setProjects(prev=>prev.map(p=>p.id===ratingProject.id?{
+    ...p,
+    myRatings:savedMap,
+    pendingRatingCount:targets.filter(t=>!savedMap[t.id]).length,
+    ratingsComplete:allRated
+   }:p));
+   setModal('');
+   notify(`Saved ${chosen.length} ${chosen.length===1?'rating':'ratings'}.`);
+  }catch(err){
+   notify(err.message||'Could not save ratings.');
+  }finally{
+   setRatingBusy(false);
   }
-  setUser(updated);
-  setPeople(prev=>prev.map(p=>p.id===user.id?updated:p));
-  setProjects(prev=>prev.map(p=>p.id===ratingProject.id?{...p,ratingsComplete:true,members:p.members.map(m=>m.id===user.id?updated:m)}:p));
-  setModal('');
-  setView('projects');
-  notify(count<3?`Rating stays at your self-assessed average (${shownRating(updated)}) until three projects are completed.`:'Rating updated using feedback from all completed projects.');
  };
 
  const continueGroup=async old=>{
-  let next={...old,id:crypto.randomUUID(),name:'Next project',idea:'',status:'active',createdAt:Date.now(),ratingsComplete:false};
+  let next={...old,id:crypto.randomUUID(),name:'Next project',idea:'',status:'active',createdAt:Date.now(),created_at:new Date().toISOString(),completed_at:null,ratingsComplete:false,leftMemberIds:[],closeVote:evaluateCloseVotes({},(old.members||[]).map(m=>m.id)),kickProposals:[]};
   if(token){
    try{
     const result=await api('/projects/'+old.id+'/continue',{method:'POST',token,body:{name:'Next project',idea:''}});
-    next={...next,id:result.id};
+    await loadCurrentProject(token);
+    ensureProjectThread({...next,id:result.id});
+    setView('project');
+    return;
    }catch(err){return notify(err.message||'Could not continue this group.');}
   }
+  const nowIso=new Date().toISOString();
+  next.members=(old.members||[]).map(m=>({...m,joinedAt:nowIso,leftAt:null,leftReason:null}));
+  next.allMembers=next.members;
   setProjects(prev=>[next,...prev]);
   ensureProjectThread(next);
   setView('project');
@@ -2344,7 +2885,15 @@ export default function App(){
   return rows.slice(0,40);
  },[project,activeAvailablePool,user?.id,nominateQuery,nominateHideConflicts,activeTeamProfile]);
 
- const waitingVoteCount=project?.joinRequests?.length||0;
+ const waitingVoteCount=(project?.joinRequests?.length||0)+(project?.kickProposals?.length||0);
+ const pendingRatingsTotal=useMemo(()=>{
+  if(!user)return 0;
+  return projects.reduce((sum,p)=>{
+   if(token)return sum+(p.pendingRatingCount||0);
+   const cls=computeDemoRatingClassification(p);
+   return sum+cls.ratable.filter(t=>!(p.myRatings||{})[t.id]).length;
+  },0);
+ },[projects,token,user]);
 
  if(view==='auth'){
   return (
@@ -2395,6 +2944,7 @@ export default function App(){
        {key==='invites'&&pendingReceivedCount>0&&<span className="nav-badge" aria-label={`${pendingReceivedCount} pending invitations`}>{pendingReceivedCount}</span>}
        {key==='teams'&&!project&&allSuggestedTeams.length>0&&<span className="nav-badge subtle-badge" aria-label={`${allSuggestedTeams.length} recommended teams`}>{allSuggestedTeams.length}</span>}
        {key==='project'&&waitingVoteCount>0&&<span className="nav-badge" aria-label={`${waitingVoteCount} waiting team votes`}>{waitingVoteCount}</span>}
+       {key==='projects'&&pendingRatingsTotal>0&&<span className="nav-badge subtle-badge" aria-label={`${pendingRatingsTotal} pending teammate ratings`}>{pendingRatingsTotal}</span>}
       </button>
      ))}
     </nav>
@@ -3058,6 +3608,14 @@ export default function App(){
      const totalMembers=project.members.length;
      const neededYes=Math.floor(totalMembers/2)+1;
      const activeMemberIds=new Set(project.members.map(m=>m.id));
+     const closeVote=project.closeVote||evaluateCloseVotes({},project.members.map(m=>m.id));
+     const myCloseVote=closeVote.votes?.[user.id]||null;
+     const finishPct=totalMembers?Math.round((closeVote.completedCount/totalMembers)*100):0;
+     const dissolvePct=totalMembers?Math.round((closeVote.dissolvedCount/totalMembers)*100):0;
+     const kickThreshold=project.kickThreshold||kickVoteThreshold(totalMembers);
+     const kickProposals=project.kickProposals||[];
+     const formerMembers=(project.allMembers||[]).filter(m=>Boolean(m.leftAt)&&m.id!==user.id);
+     const ratableFormerById=new Map((token?(project.ratableMembers||[]):computeDemoRatingClassification(project).ratable).map(m=>[m.id,m]));
      return (
       <>
        <div className="welcome">
@@ -3069,11 +3627,184 @@ export default function App(){
         <div className="actions">
          <button type="button" className="button" onClick={openProjectChat}>Project chat</button>
          <button type="button" className="button light" onClick={openNominateModal}>+ Add by vote</button>
-         <button type="button" className="button ghost" onClick={()=>finishProject('completed')}>Finish project</button>
-         <button type="button" className="button ghost" onClick={()=>finishProject('dissolved')}>Dissolve group</button>
-         <button type="button" className="button ghost" onClick={leaveProject}>Leave project</button>
+         <button
+          type="button"
+          className={`button ${myCloseVote==='completed'?'vote-btn-yes-active':'ghost'}`}
+          disabled={closeVoteBusy}
+          onClick={()=>castFinishVote('completed')}
+         >
+          {myCloseVote==='completed'?`✓ Voted finish (${closeVote.completedCount}/${totalMembers})`:`Vote to finish (${closeVote.completedCount}/${totalMembers})`}
+         </button>
+         <button
+          type="button"
+          className={`button ${myCloseVote==='dissolved'?'vote-btn-no-active':'ghost'}`}
+          disabled={closeVoteBusy}
+          onClick={()=>castFinishVote('dissolved')}
+         >
+          {myCloseVote==='dissolved'?`✓ Voted dissolve (${closeVote.dissolvedCount}/${totalMembers})`:'Vote to dissolve'}
+         </button>
+         <button type="button" className="button ghost" onClick={()=>setModal('leaveConfirm')}>Leave project</button>
         </div>
        </div>
+
+       <section className="panel governance-bar">
+        <div className="sectionhead vote-head">
+         <div>
+          <h2>Project closure vote</h2>
+          <p className="tiny-muted">A project closes immediately for everyone once <b>all {totalMembers} active {totalMembers===1?'member agrees':'members agree'}</b> (unanimous). Anyone can still leave on their own at any time.</p>
+         </div>
+         <div className="actions">
+          {myCloseVote&&(
+           <button type="button" className="textbtn" disabled={closeVoteBusy} onClick={()=>castFinishVote('cancel')}>Withdraw my vote</button>
+          )}
+          <span className="tag">{closeVote.completedCount}/{totalMembers} finish · {closeVote.dissolvedCount}/{totalMembers} dissolve</span>
+         </div>
+        </div>
+        {(closeVote.completedCount>0||closeVote.dissolvedCount>0)&&(
+         <div className="close-progress-grid">
+          {closeVote.completedCount>0&&(
+           <div className="vote-tally-row">
+            <div className="vote-tally-label">
+             <span><b>Finish project:</b> {closeVote.completedCount} of {totalMembers} agreed</span>
+             <span>{finishPct}% (needs 100%)</span>
+            </div>
+            <div className="coveragebar"><i style={{width:`${finishPct}%`}}/></div>
+           </div>
+          )}
+          {closeVote.dissolvedCount>0&&(
+           <div className="vote-tally-row">
+            <div className="vote-tally-label">
+             <span><b>Dissolve group:</b> {closeVote.dissolvedCount} of {totalMembers} agreed</span>
+             <span>{dissolvePct}% (needs 100%)</span>
+            </div>
+            <div className="coveragebar danger-bar"><i style={{width:`${dissolvePct}%`}}/></div>
+           </div>
+          )}
+         </div>
+        )}
+        <div className="vote-member-chips">
+         {project.members.map(m=>{
+          const v=closeVote.votes?.[m.id]||null;
+          return (
+           <span key={m.id} className={`vote-chip${v==='completed'?' yes':v==='dissolved'?' no':''}`}>
+            {m.username}{m.id===user.id?' (you)':''}: {v==='completed'?'Ready to finish':v==='dissolved'?'Dissolve':'Working'}
+           </span>
+          );
+         })}
+        </div>
+        {!token&&project.members.filter(m=>m.id!==user.id).length>0&&(
+         <div className="demo-vote-sim">
+          <small>Demo preview — simulate teammate closure votes:</small>
+          <div className="actions">
+           {project.members.filter(m=>m.id!==user.id).map(m=>(
+            <span key={m.id} className="demo-sim-group">
+             <span>{m.username}:</span>
+             <button type="button" className="textbtn" onClick={()=>applyDemoCloseVote(m.id,'completed')}>Finish</button>
+             <button type="button" className="textbtn" onClick={()=>applyDemoCloseVote(m.id,'dissolved')}>Dissolve</button>
+             <button type="button" className="textbtn" onClick={()=>applyDemoCloseVote(m.id,'cancel')}>Clear</button>
+            </span>
+           ))}
+          </div>
+         </div>
+        )}
+       </section>
+
+       {kickProposals.length>0&&(
+        <section className="panel kick-banner-panel">
+         <div className="sectionhead vote-head">
+          <div>
+           <h2>Active removal votes (3/5 majority)</h2>
+           <p className="tiny-muted">Removing a member requires at least <b>3/5 (60%)</b> of all active members voting yes ({kickThreshold.needed} of {kickThreshold.total} yes). The member named cannot vote on their own removal.</p>
+          </div>
+          <span className="tag prohibited">{kickProposals.length} active</span>
+         </div>
+         <div className="kick-proposals-grid">
+          {kickProposals.map(kp=>{
+           const tally=kp.tally||evaluateKickTally(kp.votes||{},project.members.map(m=>m.id),kp.targetId);
+           const isTarget=kp.targetId===user.id;
+           const isInitiator=kp.initiatedBy===user.id;
+           const myKickVote=Object.prototype.hasOwnProperty.call(kp.votes||{},user.id)?kp.votes[user.id]:null;
+           const pctOfNeeded=Math.min(100,Math.round((tally.yes/Math.max(1,tally.needed))*100));
+           const busy=kickBusyId===kp.id;
+           return (
+            <div className="vote-card kick-card" key={kp.id}>
+             <div className="vote-card-top">
+              <div className="join-person">
+               <span className="person-avatar vote-avatar">{(kp.targetProfile?.username||'M').slice(0,2).toUpperCase()}</span>
+               <span className="member-row-copy">
+                <b>Remove {kp.targetProfile?.username||'Member'}{isTarget?' (you)':''}</b>
+                <small>Proposed by {kp.initiatorName} · {kp.createdAt?formatChatTime(kp.createdAt):'just now'}</small>
+               </span>
+              </div>
+              {isInitiator&&(
+               <button type="button" className="textbtn vote-remove-btn" disabled={busy} onClick={()=>cancelKickVote(kp.id)}>
+                {busy?'Cancelling...':'Cancel vote'}
+               </button>
+              )}
+             </div>
+             {kp.reason&&<p className="kick-reason">"{kp.reason}"</p>}
+             <div className="vote-tally-row">
+              <div className="vote-tally-label">
+               <span><b>{tally.yes}</b> yes · <b>{tally.no}</b> no ({tally.percent}% of team)</span>
+               <span>{tally.voted}/{tally.eligibleVoters} eligible voted · needs <b>{tally.needed}/{tally.total}</b> yes</span>
+              </div>
+              <div className="coveragebar danger-bar"><i style={{width:`${pctOfNeeded}%`}}/></div>
+             </div>
+             <div className="vote-member-chips">
+              {project.members.map(m=>{
+               if(m.id===kp.targetId){
+                return <span key={m.id} className="vote-chip muted-chip">{m.username}: Named (no vote)</span>;
+               }
+               const mv=Object.prototype.hasOwnProperty.call(kp.votes||{},m.id)?kp.votes[m.id]:null;
+               return (
+                <span key={m.id} className={`vote-chip${mv===true?' no':mv===false?' yes':''}`}>
+                 {m.username}{m.id===user.id?' (you)':''}: {mv===true?'Kick':mv===false?'Keep':'Waiting'}
+                </span>
+               );
+              })}
+             </div>
+             {isTarget?(
+              <p className="tiny-muted">You cannot vote on your own removal. You may still leave the project anytime if you prefer.</p>
+             ):(
+              <div className="actions vote-actions">
+               <button
+                type="button"
+                className={`button small ${myKickVote===true?'vote-btn-no-active':'ghost'}`}
+                disabled={busy}
+                onClick={()=>voteKick(kp.id,true)}
+               >
+                {myKickVote===true?'✓ Voted kick':'Vote kick (yes)'}
+               </button>
+               <button
+                type="button"
+                className={`button small ${myKickVote===false?'vote-btn-yes-active':'light'}`}
+                disabled={busy}
+                onClick={()=>voteKick(kp.id,false)}
+               >
+                {myKickVote===false?'✓ Voted keep':'Vote keep (no)'}
+               </button>
+              </div>
+             )}
+             {!token&&project.members.filter(m=>m.id!==user.id&&m.id!==kp.targetId).length>0&&(
+              <div className="demo-vote-sim">
+               <small>Demo preview — simulate teammate votes:</small>
+               <div className="actions">
+                {project.members.filter(m=>m.id!==user.id&&m.id!==kp.targetId).map(m=>(
+                 <span key={m.id} className="demo-sim-group">
+                  <span>{m.username}:</span>
+                  <button type="button" className="textbtn" onClick={()=>applyDemoKickVote(kp.id,m.id,true)}>Kick</button>
+                  <button type="button" className="textbtn" onClick={()=>applyDemoKickVote(kp.id,m.id,false)}>Keep</button>
+                 </span>
+                ))}
+               </div>
+              </div>
+             )}
+            </div>
+           );
+          })}
+         </div>
+        </section>
+       )}
 
        <section className="panel team-profile-panel">
         <div className="sectionhead">
@@ -3088,17 +3819,73 @@ export default function App(){
 
        <div className="project-layout">
         <section className="panel">
-         <div className="sectionhead"><h2>Team members ({totalMembers})</h2><span>Ratings  |  roles</span></div>
-         {project.members.map(m=>(
-          <button type="button" className="member-row" key={m.id} onClick={()=>openProfile(m)}>
-           <span className="person-avatar">{m.username.slice(0,2).toUpperCase()}</span>
-           <span className="member-row-copy">
-            <b>{m.username}{m.id===user.id?' (you)':''}</b>
-            {m.skills?.length>0&&<small>{m.skills.map(s=>`${s.role} ${s.selfRating}★`).join(' · ')}</small>}
-           </span>
-           <span className="ratingbox">★ {shownRating(m)}  |  {m.completedProjects||0} proj</span>
-          </button>
-         ))}
+         <div className="sectionhead">
+          <h2>Team members ({totalMembers})</h2>
+          <span>{kickThreshold.possible?`Kick vote: ${kickThreshold.needed}/${kickThreshold.total} (3/5)`:'3+ members for kick vote'}</span>
+         </div>
+         {project.members.map(m=>{
+          const hasOpenKick=kickProposals.some(k=>k.targetId===m.id);
+          return (
+           <div className="member-row-wrap" key={m.id}>
+            <button type="button" className="member-row" onClick={()=>openProfile(m)}>
+             <span className="person-avatar">{m.username.slice(0,2).toUpperCase()}</span>
+             <span className="member-row-copy">
+              <b>{m.username}{m.id===user.id?' (you)':''}</b>
+              {m.skills?.length>0&&<small>{m.skills.map(s=>`${s.role} ${s.selfRating}★`).join(' · ')}</small>}
+              {m.joinedAt&&<small className="tenure-sub">Joined {formatTenureStamp(m.joinedAt)}</small>}
+             </span>
+             <span className="ratingbox">★ {shownRating(m)}  |  {m.completedProjects||0} proj</span>
+            </button>
+            {m.id!==user.id&&(
+             hasOpenKick
+              ? <span className="tag prohibited member-kick-tag">Vote open</span>
+              : <button
+                 type="button"
+                 className="textbtn member-kick-btn"
+                 disabled={!kickThreshold.possible}
+                 title={kickThreshold.possible?`Start 3/5 removal vote (${kickThreshold.needed}/${kickThreshold.total} yes needed)`:'Requires at least 3 active members for a 3/5 vote'}
+                 onClick={()=>openKickModal(m)}
+                >
+                 Kick vote
+                </button>
+            )}
+           </div>
+          );
+         })}
+
+         {formerMembers.length>0&&(
+          <div className="former-members-box">
+           <h4>Former teammates (chronological)</h4>
+           {formerMembers.map(fm=>{
+            const ratableInfo=ratableFormerById.get(fm.id);
+            const existingScore=(project.myRatings||{})[fm.id];
+            return (
+             <div className="former-member-row" key={fm.id}>
+              <div className="member-row-copy">
+               <b>
+                {fm.username}{' '}
+                <span className={`tag ${fm.leftReason==='kicked'?'prohibited':''}`}>
+                 {fm.leftReason==='kicked'?'Removed (3/5)':'Left'}
+                </span>
+               </b>
+               <small>
+                {fm.joinedAt?formatTenureStamp(fm.joinedAt):'—'} → {fm.leftAt?formatTenureStamp(fm.leftAt):'—'}
+                {ratableInfo?` · ${formatOverlapDuration(ratableInfo.overlapDurationMs)}`:' · Did not overlap with you'}
+               </small>
+              </div>
+              {ratableInfo?(
+               <button type="button" className="button ghost small" onClick={()=>openRatingsForProject(project)}>
+                {existingScore?`Rated ★${existingScore}`:'Rate'}
+               </button>
+              ):(
+               <span className="tiny-muted">No overlap</span>
+              )}
+             </div>
+            );
+           })}
+          </div>
+         )}
+
          <div className="idea-box"><b>Project idea</b><p>{project.idea}</p></div>
          <div className="actions">
           <button type="button" className="button light small" onClick={openNominateModal}>+ Propose person to vote</button>
@@ -3446,23 +4233,75 @@ export default function App(){
 
     {view==='projects'&&(
      <>
-      <div className="welcome"><div><div className="eyebrow">History</div><h1>Your projects.</h1><p>Completed project counts appear on member profiles.</p></div></div>
+      <div className="welcome">
+       <div>
+        <div className="eyebrow">History</div>
+        <h1>Your projects.</h1>
+        <p>Chronological timeline of your teams. You can only rate teammates whose time on a project overlapped with yours.</p>
+       </div>
+       {token&&(
+        <div className="actions">
+         <button type="button" className="button ghost small" disabled={historyLoading} onClick={()=>loadProjectHistory(token)}>
+          {historyLoading?'Refreshing...':'Refresh'}
+         </button>
+        </div>
+       )}
+      </div>
       {projects.length?(
        <div className="people-grid">
-        {projects.map(p=>(
-         <article className="panel history-card" key={p.id}>
-          <div className="eyebrow">{p.status==='active'?'Active':p.status==='completed'?'Completed':'Dissolved'}</div>
-          <h3>{p.name}</h3>
-          <p>{p.idea}</p>
-          <div className="tags">{p.members.map(m=><i className="tag" key={m.id}>{m.username}</i>)}</div>
-          {p.status!=='active'&&(
-           <div className="actions">
-            <button className="button light small" onClick={()=>continueGroup(p)}>Continue with this group</button>
-            <button className="button ghost small" onClick={()=>{setRatingProject(p);setRatingDraft({});setModal('ratings')}}>Update ratings</button>
+        {projects.map(p=>{
+         const leftEarly=Boolean(p.myMembership?.leftAt||(p.leftMemberIds||[]).includes(user.id));
+         const wasKicked=p.myMembership?.leftReason==='kicked';
+         const statusLabel=p.status==='active'
+          ? (wasKicked?'Removed (3/5 vote) · Team active':leftEarly?'Left early · Team active':'Active')
+          : (p.status==='completed'?'Completed':'Dissolved')+(wasKicked?' · Removed early':leftEarly?' · Left early':'');
+         const cls=token
+          ? {ratable:p.ratableMembers||[],nonOverlapping:p.nonOverlappingMembers||[]}
+          : computeDemoRatingClassification(p);
+         const pendingCount=cls.ratable.filter(t=>!(p.myRatings||{})[t.id]).length;
+         const roster=p.allMembers?.length?p.allMembers:(p.members||[]);
+         const canContinue=p.status!=='active'&&!leftEarly&&!project;
+         return (
+          <article className="panel history-card" key={p.id}>
+           <div className="history-card-head">
+            <div className="eyebrow">{statusLabel}</div>
+            {pendingCount>0&&<span className="tag need">{pendingCount} to rate</span>}
            </div>
-          )}
-         </article>
-        ))}
+           <h3>{p.name}</h3>
+           <p>{p.idea}</p>
+           {(p.created_at||p.completed_at||p.myMembership?.leftAt)&&(
+            <div className="tiny-muted history-dates">
+             Started {formatTenureStamp(p.created_at||(p.createdAt?new Date(p.createdAt).toISOString():null))}
+             {p.myMembership?.leftAt?` · You ${wasKicked?'removed':'left'} ${formatTenureStamp(p.myMembership.leftAt)}`:''}
+             {p.completed_at?` · Closed ${formatTenureStamp(p.completed_at)}`:''}
+            </div>
+           )}
+           <div className="tags">
+            {roster.map(m=>(
+             <i className={`tag${m.leftReason==='kicked'?' prohibited':''}`} key={m.id}>
+              {m.username}{m.leftReason==='kicked'?' (removed)':m.leftAt?' (left)':''}
+             </i>
+            ))}
+           </div>
+           {cls.nonOverlapping.length>0&&(
+            <p className="tiny-muted">{cls.nonOverlapping.length} {cls.nonOverlapping.length===1?'member didn’t':'members didn’t'} overlap with your tenure.</p>
+           )}
+           <div className="actions">
+            {p.status==='active'&&!leftEarly&&(
+             <button type="button" className="button small" onClick={()=>setView('project')}>Open workspace</button>
+            )}
+            {canContinue&&(
+             <button type="button" className="button light small" onClick={()=>continueGroup(p)}>Continue with this group</button>
+            )}
+            {cls.ratable.length>0&&(
+             <button type="button" className={`button ${pendingCount>0?'light':'ghost'} small`} onClick={()=>openRatingsForProject(p)}>
+              {pendingCount>0?`Rate teammates (${pendingCount})`:'Update ratings'}
+             </button>
+            )}
+           </div>
+          </article>
+         );
+        })}
        </div>
       ):<div className="empty"><b>No project history yet.</b>Your current rating ({shownRating(user)}) is the average of your self-assessed roles.</div>}
      </>
@@ -3654,19 +4493,106 @@ export default function App(){
    {modal==='ratings'&&ratingProject&&(
     <Modal onClose={()=>setModal('')}>
      <h2>Rate your teammates</h2>
-     <p>Ratings open after the project is completed or the group is dissolved.</p>
-     {ratingProject.members.filter(m=>m.id!==user.id).map(m=>(
-      <label className="field" key={m.id}>
-       {m.username}
-       <select value={ratingDraft[m.id]||''} onChange={e=>setRatingDraft(v=>({...v,[m.id]:e.target.value}))}>
-        <option value="">Choose a rating</option>
-        {[5,4,3,2,1].map(n=><option key={n} value={n}>{n} / 5</option>)}
-       </select>
-      </label>
-     ))}
+     <p>Shown in <b>chronological order</b> of when you worked together. Only teammates whose time on <b>{ratingProject.name}</b> overlapped with yours can be rated.</p>
+     {ratingModalData.ratable.length?(
+      <div className="rating-chrono-list">
+       {ratingModalData.ratable.map(m=>(
+        <div className="rating-chrono-row" key={m.id}>
+         <div className="rating-chrono-info">
+          <div className="nominate-title-row">
+           <b>{m.username}</b>
+           {m.leftReason==='kicked'&&<span className="tag prohibited">Removed (3/5)</span>}
+           {m.leftAt&&m.leftReason!=='kicked'&&<span className="tag">Left early</span>}
+           {!m.leftAt&&<span className="tag need">Stayed to end</span>}
+          </div>
+          <small className="tiny-muted">
+           On project: {formatTenureStamp(m.joinedAt)} → {m.leftAt?formatTenureStamp(m.leftAt):(ratingProject.completed_at?formatTenureStamp(ratingProject.completed_at):'closed')}
+          </small>
+          {m.overlapStart&&m.overlapEnd&&(
+           <small className="overlap-pill">
+            Overlap: {formatTenureStamp(m.overlapStart)} → {formatTenureStamp(m.overlapEnd)} ({formatOverlapDuration(m.overlapDurationMs)})
+           </small>
+          )}
+         </div>
+         <select
+          className="rating-select"
+          value={ratingDraft[m.id]||''}
+          onChange={e=>setRatingDraft(v=>({...v,[m.id]:e.target.value}))}
+         >
+          <option value="">Rate…</option>
+          {[5,4,3,2,1].map(n=><option key={n} value={n}>{n} ★</option>)}
+         </select>
+        </div>
+       ))}
+      </div>
+     ):(
+      <div className="empty compact-empty">
+       <b>No eligible teammates to rate yet.</b>
+       <p className="tiny-muted">Ratings unlock chronologically once a shared stint ends (when you leave, a teammate leaves, or the project closes).</p>
+      </div>
+     )}
+     {ratingModalData.nonOverlapping.length>0&&(
+      <div className="non-overlap-box">
+       <h4>Did not overlap with your time (cannot be rated)</h4>
+       {ratingModalData.nonOverlapping.map(m=>(
+        <div className="non-overlap-row" key={m.id}>
+         <span><b>{m.username}</b></span>
+         <small>{formatTenureStamp(m.joinedAt)} → {m.leftAt?formatTenureStamp(m.leftAt):'active/closed'}</small>
+        </div>
+       ))}
+      </div>
+     )}
      <div className="modalfoot">
-      <button className="button ghost" onClick={()=>setModal('')}>Later</button>
-      <button className="button" onClick={submitRatings}>Submit ratings</button>
+      <button type="button" className="button ghost" onClick={()=>setModal('')}>Later</button>
+      {ratingModalData.ratable.length>0&&(
+       <button type="button" className="button" disabled={ratingBusy} onClick={submitRatings}>
+        {ratingBusy?'Saving...':'Submit ratings'}
+       </button>
+      )}
+     </div>
+    </Modal>
+   )}
+
+   {modal==='kick'&&project&&kickTarget&&(()=>{
+    const th=kickVoteThreshold(project.members.length);
+    return (
+     <Modal onClose={()=>{setModal('');setKickTarget(null);}}>
+      <h2>Start 3/5 removal vote</h2>
+      <p>Propose removing <b>{kickTarget.username}</b> from <b>{project.name}</b>. Removal requires at least <b>{th.needed} of {th.total} active members</b> ({Math.round((th.needed/th.total)*100)}% ≥ 60% = 3/5) voting yes.</p>
+      <div className="noticebar">
+       Your <b>Yes</b> vote is counted automatically. <b>{kickTarget.username}</b> will not be able to vote on their own removal, and if removed their combined roles will be cleared from the team immediately.
+      </div>
+      <label className="about-label">
+       Reason <span>Optional, shown to team members</span>
+       <textarea
+        maxLength={300}
+        value={kickReason}
+        onChange={e=>setKickReason(e.target.value)}
+        placeholder="Briefly explain why you are proposing this vote..."
+       />
+      </label>
+      <div className="modalfoot">
+       <button type="button" className="button ghost" onClick={()=>{setModal('');setKickTarget(null);}}>Cancel</button>
+       <button type="button" className="button vote-btn-no-active" disabled={kickBusyId===kickTarget.id} onClick={startKickVote}>
+        {kickBusyId===kickTarget.id?'Starting...':`Start vote (1/${th.needed} yes)`}
+       </button>
+      </div>
+     </Modal>
+    );
+   })()}
+
+   {modal==='leaveConfirm'&&project&&(
+    <Modal onClose={()=>setModal('')}>
+     <h2>Leave {project.name}?</h2>
+     <p>You can leave any active project whenever you want—no team vote required.</p>
+     <div className="noticebar">
+      Leaving records your exit time so you can rate teammates whose time on this project overlapped with yours. Your roles will immediately be removed from the team's combined matchmaking profile.
+     </div>
+     <div className="modalfoot">
+      <button type="button" className="button ghost" onClick={()=>setModal('')}>Stay on team</button>
+      <button type="button" className="button vote-btn-no-active" disabled={leaveBusy} onClick={leaveProject}>
+       {leaveBusy?'Leaving...':'Leave project now'}
+      </button>
      </div>
     </Modal>
    )}
