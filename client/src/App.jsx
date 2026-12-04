@@ -16,6 +16,17 @@ const clampStars=(value,fallback)=>{
  return Number.isFinite(n)&&n>=1&&n<=5?n:fallback;
 };
 
+const formatChatTime=iso=>{
+ if(!iso)return '';
+ const d=new Date(iso);
+ if(Number.isNaN(d.getTime()))return '';
+ const now=new Date();
+ const sameDay=d.toDateString()===now.toDateString();
+ return sameDay
+  ? d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})
+  : d.toLocaleDateString([],{month:'short',day:'numeric'})+' · '+d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
+};
+
 const normalizeSkills=list=>Array.isArray(list)
  ? list.filter(x=>x&&x.role).map(x=>({role:x.role,selfRating:clampStars(x.selfRating,3)}))
  : [];
@@ -598,6 +609,8 @@ function PersonCard({
  person,
  onOpen,
  onInvite,
+ onNominate,
+ isWaitingVote=false,
  matched,
  total,
  optionalMatched,
@@ -677,13 +690,20 @@ function PersonCard({
    )}
    <div className="person-foot">
     <button type="button" className="textbtn" onClick={()=>onOpen(person)}>View profile</button>
-    {inviteState==='sent'?(
-     <button type="button" className="button small invite-sent-btn" onClick={()=>onOpenInvites&&onOpenInvites('sent')}>Invite sent</button>
-    ):inviteState==='received'?(
-     <button type="button" className="button light small" onClick={()=>onOpenInvites&&onOpenInvites('received')}>Respond to invite</button>
-    ):(
-     <button type="button" className="button small" onClick={()=>onInvite(person)}>{isTeamInvite?'Invite to team':'Invite to project'}</button>
-    )}
+    <div className="actions">
+     {isTeamInvite&&onNominate&&(
+      isWaitingVote
+       ? <span className="tag need">In vote queue</span>
+       : <button type="button" className="button light small" onClick={()=>onNominate(person)}>Propose for vote</button>
+     )}
+     {inviteState==='sent'?(
+      <button type="button" className="button small invite-sent-btn" onClick={()=>onOpenInvites&&onOpenInvites('sent')}>Invite sent</button>
+     ):inviteState==='received'?(
+      <button type="button" className="button light small" onClick={()=>onOpenInvites&&onOpenInvites('received')}>Respond to invite</button>
+     ):(
+      <button type="button" className="button small" onClick={()=>onInvite(person)}>{isTeamInvite?'Invite to team':'Invite to project'}</button>
+     )}
+    </div>
    </div>
   </article>
  );
@@ -988,6 +1008,18 @@ export default function App(){
  const [selectedTeam,setSelectedTeam]=useState(null);
  const [joinBusyId,setJoinBusyId]=useState(null);
  const [demoJoinRequests,setDemoJoinRequests]=useState(()=>load('pc-demo-team-reqs',[]));
+ const [nominateQuery,setNominateQuery]=useState('');
+ const [nominateHideConflicts,setNominateHideConflicts]=useState(true);
+ const [nominateBusyId,setNominateBusyId]=useState(null);
+ const [voteBusyId,setVoteBusyId]=useState(null);
+ const [removingReqId,setRemovingReqId]=useState(null);
+ const [projectMessagesById,setProjectMessagesById]=useState({});
+ const [chatLoading,setChatLoading]=useState(false);
+ const [chatSending,setChatSending]=useState(false);
+ const [chatError,setChatError]=useState('');
+ const [chatPersisted,setChatPersisted]=useState(null);
+ const chatLogRef=useRef(null);
+ const inlineChatLogRef=useRef(null);
 
  const notify=text=>{setNotice(text);setTimeout(()=>setNotice(''),3500)};
 
@@ -1077,8 +1109,14 @@ export default function App(){
   setInbox([]);
   setProjects([]);
   setThreads([]);
+  setSelectedThread(null);
+  setProjectMessagesById({});
+  setChatError('');
+  setChatPersisted(null);
   setServerAvailable(null);
   setServerSuggestions(null);
+  setServerTeamSuggestions(null);
+  setSelectedTeam(null);
   setDraft({
    about:normalized.about||'',
    skills:normalized.skills||[],
@@ -1156,9 +1194,33 @@ export default function App(){
    }catch{}
    const active={...raw,name:raw.name,idea:raw.idea,status:raw.status,members,teamProfile,joinRequests,votes};
    setProjects(prev=>[active,...prev.filter(x=>x.id!==active.id)]);
+   setThreads(prev=>{
+    const chatId='chat-'+active.id;
+    const existing=prev.find(t=>t.id===chatId||t.projectId===active.id);
+    if(existing){
+     return prev.map(t=>(t.id===existing.id?{...t,id:chatId,projectId:active.id,name:active.name,idea:active.idea,members}:t));
+    }
+    return [{id:chatId,projectId:active.id,kind:'project',name:active.name,members,idea:active.idea,messages:[]},...prev];
+   });
    return active;
   }catch{
    return null;
+  }
+ };
+
+ const loadProjectMessages=async(projectId,activeToken=token,silent=false)=>{
+  if(!projectId||!activeToken)return;
+  if(!silent)setChatLoading(true);
+  try{
+   const data=await api('/projects/'+projectId+'/messages?limit=150',{token:activeToken});
+   const list=Array.isArray(data?.messages)?data.messages:[];
+   setProjectMessagesById(prev=>({...prev,[projectId]:list}));
+   if(typeof data?.persisted==='boolean')setChatPersisted(data.persisted);
+   setChatError('');
+  }catch(err){
+   if(!silent)setChatError(err.message||'Could not load project messages.');
+  }finally{
+   if(!silent)setChatLoading(false);
   }
  };
 
@@ -1345,6 +1407,12 @@ export default function App(){
   setServerTeamSuggestions(null);
   setSelectedTeam(null);
   setServerAvailable(null);
+  setThreads([]);
+  setSelectedThread(null);
+  setProjectMessagesById({});
+  setChatError('');
+  setChatPersisted(null);
+  setMessage('');
   setPassword('');
   setAuthFeedback(null);
   setAuthMode('login');
@@ -1395,7 +1463,7 @@ export default function App(){
  },[view,token,project]);
 
  useEffect(()=>{
-  if(token&&(view==='search'||modal==='composeInvite')){
+  if(token&&(view==='search'||modal==='composeInvite'||modal==='nominate')){
    loadAvailablePeople(token);
   }
  },[token,view,modal]);
@@ -1417,6 +1485,48 @@ export default function App(){
    loadCurrentProject(token);
   }
  },[token,view]);
+
+ // Keep active project thread auto-created & selected when entering Messages
+ useEffect(()=>{
+  if(!project)return;
+  const chatId='chat-'+project.id;
+  setThreads(prev=>{
+   const found=prev.find(t=>t.projectId===project.id||t.id===chatId);
+   if(found){
+    const sameCount=(found.members?.length||0)===(project.members?.length||0);
+    if(sameCount&&found.name===project.name&&found.id===chatId)return prev;
+    return prev.map(t=>t.id===found.id?{...t,id:chatId,projectId:project.id,name:project.name,idea:project.idea,members:project.members}:t);
+   }
+   return [{
+    id:chatId,
+    projectId:project.id,
+    kind:'project',
+    name:project.name,
+    members:project.members,
+    idea:project.idea,
+    messages:[{id:'sys-welcome-'+project.id,kind:'system',senderName:'ProjectCrew',from:'ProjectCrew',body:'Your active project chat is ready. Keep personal contact details private.',text:'Your active project chat is ready. Keep personal contact details private.',createdAt:new Date().toISOString()}]
+   },...prev];
+  });
+  if(view==='messages'&&!selectedThread){
+   setSelectedThread(chatId);
+  }
+ },[project?.id,project?.members?.length,project?.name,view,selectedThread]);
+
+ // Poll live active project chat messages while viewing Messages or My project
+ useEffect(()=>{
+  if(!token||!project?.id)return;
+  if(view!=='messages'&&view!=='project')return;
+  loadProjectMessages(project.id,token,false);
+  const timer=setInterval(()=>loadProjectMessages(project.id,token,true),2500);
+  return()=>clearInterval(timer);
+ },[token,project?.id,view]);
+
+ // Silently refresh voting queue & roster while viewing My project
+ useEffect(()=>{
+  if(!token||!project?.id||view!=='project')return;
+  const timer=setInterval(()=>loadCurrentProject(token),6000);
+  return()=>clearInterval(timer);
+ },[token,project?.id,view]);
 
  const demoTeamResult=useMemo(()=>{
   if(token||!user)return {teams:[],stats:null};
@@ -1737,17 +1847,147 @@ export default function App(){
  };
 
  const ensureProjectThread=p=>{
-  const found=threads.find(t=>t.projectId===p.id);
-  const t=found||{id:'chat-'+p.id,projectId:p.id,kind:'project',members:p.members,idea:p.idea,messages:[{from:'ProjectCrew',text:'Your project chat is ready. Keep personal contact details private.'}]};
-  if(!found)setThreads(prev=>[t,...prev]);
-  setSelectedThread(t.id);
+  if(!p)return;
+  const chatId='chat-'+p.id;
+  setThreads(prev=>{
+   const found=prev.find(t=>t.projectId===p.id||t.id===chatId);
+   if(found){
+    return prev.map(t=>t.id===found.id?{...t,id:chatId,projectId:p.id,name:p.name,idea:p.idea,members:p.members}:t);
+   }
+   return [{
+    id:chatId,
+    projectId:p.id,
+    kind:'project',
+    name:p.name,
+    members:p.members,
+    idea:p.idea,
+    messages:[{id:'sys-welcome-'+p.id,kind:'system',senderName:'ProjectCrew',from:'ProjectCrew',body:'Your active project chat is ready. Keep personal contact details private.',text:'Your active project chat is ready. Keep personal contact details private.',createdAt:new Date().toISOString()}]
+   },...prev];
+  });
+  setSelectedThread(chatId);
  };
 
- const activeThread=threads.find(t=>t.id===selectedThread);
- const sendMessage=()=>{
-  if(!message.trim()||!activeThread)return;
-  setThreads(prev=>prev.map(t=>t.id===selectedThread?{...t,messages:[...t.messages,{from:user.username,text:message.trim()}]}:t));
+ const openProjectChat=()=>{
+  if(!project)return notify('No active project yet.');
+  ensureProjectThread(project);
+  setView('messages');
+  if(token)loadProjectMessages(project.id,token,false);
+ };
+
+ const appendDemoProjectSystemMessage=(projectId,text)=>{
+  const chatId='chat-'+projectId;
+  const sys={
+   id:crypto.randomUUID(),
+   projectId,
+   kind:'system',
+   senderId:null,
+   senderName:'ProjectCrew',
+   from:'ProjectCrew',
+   body:text,
+   text,
+   createdAt:new Date().toISOString()
+  };
+  setThreads(prev=>{
+   const found=prev.find(t=>t.projectId===projectId||t.id===chatId);
+   if(!found)return prev;
+   return prev.map(t=>t.id===found.id?{...t,messages:[...(t.messages||[]),sys]}:t);
+  });
+ };
+
+ const activeThread=useMemo(()=>{
+  if(!threads.length)return null;
+  return threads.find(t=>t.id===selectedThread)||threads[0]||null;
+ },[threads,selectedThread]);
+
+ const activeProjectMessages=useMemo(()=>{
+  if(!project)return [];
+  if(token)return projectMessagesById[project.id]||[];
+  const t=threads.find(x=>x.projectId===project.id||x.id==='chat-'+project.id);
+  return (t?.messages||[]).map((m,idx)=>({
+   id:m.id||`demo-${idx}`,
+   senderId:m.senderId||(m.from===user?.username?user?.id:null),
+   senderName:m.senderName||m.from||'Member',
+   body:m.body??m.text??'',
+   kind:m.kind||(m.from==='ProjectCrew'?'system':'message'),
+   createdAt:m.createdAt||null
+  }));
+ },[project,token,projectMessagesById,threads,user?.id,user?.username]);
+
+ const scrollChatToBottom=ref=>{
+  requestAnimationFrame(()=>{
+   const el=ref?.current;
+   if(el)el.scrollTop=el.scrollHeight;
+  });
+ };
+
+ useEffect(()=>{
+  if(view==='messages')scrollChatToBottom(chatLogRef);
+  if(view==='project')scrollChatToBottom(inlineChatLogRef);
+ },[activeProjectMessages.length,activeThread?.id,activeThread?.messages?.length,view]);
+
+ const sendProjectMessage=async(rawText=message)=>{
+  const body=String(rawText||'').trim();
+  if(!body||!project||chatSending)return;
+  if(body.length>2000)return notify('Messages can be up to 2,000 characters.');
+  if(token){
+   setChatSending(true);
+   setChatError('');
+   try{
+    const res=await api('/projects/'+project.id+'/messages',{method:'POST',token,body:{body}});
+    const saved=res?.message;
+    if(saved){
+     setProjectMessagesById(prev=>{
+      const existing=prev[project.id]||[];
+      if(existing.some(m=>m.id===saved.id))return prev;
+      return {...prev,[project.id]:[...existing,saved]};
+     });
+    }
+    if(typeof res?.persisted==='boolean')setChatPersisted(res.persisted);
+    setMessage('');
+    scrollChatToBottom(chatLogRef);
+    scrollChatToBottom(inlineChatLogRef);
+   }catch(err){
+    setChatError(err.message||'Message could not be sent.');
+    notify(err.message||'Message could not be sent.');
+   }finally{
+    setChatSending(false);
+   }
+   return;
+  }
+  const chatId='chat-'+project.id;
+  const demoMsg={
+   id:crypto.randomUUID(),
+   projectId:project.id,
+   senderId:user.id,
+   senderName:user.username,
+   from:user.username,
+   body,
+   text:body,
+   kind:'message',
+   createdAt:new Date().toISOString()
+  };
+  setThreads(prev=>{
+   const found=prev.find(t=>t.projectId===project.id||t.id===chatId);
+   if(found){
+    return prev.map(t=>t.id===found.id?{...t,messages:[...(t.messages||[]),demoMsg]}:t);
+   }
+   return [{id:chatId,projectId:project.id,kind:'project',name:project.name,members:project.members,idea:project.idea,messages:[demoMsg]},...prev];
+  });
   setMessage('');
+  scrollChatToBottom(chatLogRef);
+  scrollChatToBottom(inlineChatLogRef);
+ };
+
+ const sendMessage=async()=>{
+  const body=message.trim();
+  if(!body||!activeThread)return;
+  if(activeThread.kind==='project'&&project&&activeThread.projectId===project.id){
+   return sendProjectMessage(body);
+  }
+  const localMsg={id:crypto.randomUUID(),from:user.username,senderName:user.username,body,text:body,kind:'message',createdAt:new Date().toISOString()};
+  setThreads(prev=>prev.map(t=>t.id===activeThread.id?{...t,messages:[...(t.messages||[]),localMsg]}:t));
+  setMessage('');
+  scrollChatToBottom(chatLogRef);
  };
 
  const leaveProject=async()=>{
@@ -1807,51 +2047,224 @@ export default function App(){
   setView('project');
  };
 
- const voteFor=async(candidateId,approve)=>{
-  if(!project)return;
-  let selectedByServer=null;
-  let updatedServerTeam=null;
-  if(token){
-   try{
-    await api('/projects/'+project.id+'/join-requests/'+candidateId+'/vote',{method:'POST',token,body:{approve}});
-    const result=await api('/projects/'+project.id+'/resolve-join-vote',{method:'POST',token,body:{}});
-    selectedByServer=result.selected||null;
-    updatedServerTeam=result.team||null;
-   }catch(err){if(err.status!==409)return notify(err.message||'Vote was not saved.');}
+ const openNominateModal=()=>{
+  if(!project)return notify('Form an active team first.');
+  setNominateQuery('');
+  setNominateHideConflicts(true);
+  setModal('nominate');
+  if(token)loadAvailablePeople(token);
+ };
+
+ const nominatePerson=async candidate=>{
+  if(!project||!candidate?.id)return;
+  if(project.members.some(m=>m.id===candidate.id)){
+   return notify(`${candidate.username} is already on your team.`);
   }
+  if((project.joinRequests||[]).some(j=>j.person?.id===candidate.id)){
+   return notify(`${candidate.username} is already in the team vote queue.`);
+  }
+  setNominateBusyId(candidate.id);
+  try{
+   if(token){
+    const res=await api('/projects/'+project.id+'/nominate',{method:'POST',token,body:{candidateId:candidate.id}});
+    if(res?.outcome==='approved'){
+     const nextMembers=res.team?.members?.length
+      ? normalizeTeamMembers(res.team.members)
+      : [...project.members,normalizePerson(candidate)];
+     setProjects(prev=>prev.map(p=>p.id!==project.id?p:{
+      ...p,
+      members:nextMembers,
+      teamProfile:res.team?.teamProfile||computeTeamProfile(nextMembers)
+     }));
+     loadProjectMessages(project.id,token,true);
+     loadAvailablePeople(token,true);
+     setModal('');
+     notify(`${candidate.username} joined the team and combined team roles updated.`);
+     return;
+    }
+    const jr=res?.request;
+    const reqEntry={id:jr?.id||crypto.randomUUID(),person:normalizePerson(res?.candidate||candidate)};
+    const initialVotes=res?.votes||{[user.id]:true};
+    setProjects(prev=>prev.map(p=>p.id!==project.id?p:{
+     ...p,
+     joinRequests:[...(p.joinRequests||[]).filter(x=>x.id!==reqEntry.id&&x.person?.id!==candidate.id),reqEntry],
+     votes:{...(p.votes||{}),[reqEntry.id]:initialVotes}
+    }));
+    loadProjectMessages(project.id,token,true);
+    const needed=res?.tally?.needed||(Math.floor(project.members.length/2)+1);
+    notify(`Proposed ${candidate.username} for vote (your Yes vote is recorded — needs ${needed} yes).`);
+    return;
+   }
+   // Demo mode validation
+   const tp=project.teamProfile||computeTeamProfile(project.members||[]);
+   const check=evaluateTeamMatch(candidate,tp);
+   if(check.reason==='team_prohibits_user_role')return notify(`Cannot propose ${candidate.username}: they hold a role prohibited by your team.`);
+   if(check.reason==='user_prohibits_team_required')return notify(`Cannot propose ${candidate.username}: they prohibit a role required by your team.`);
+   if(check.reason==='user_prohibits_team_offered')return notify(`Cannot propose ${candidate.username}: they prohibit a role offered by your team.`);
+   const total=project.members.length;
+   const needed=Math.floor(total/2)+1;
+   if(1>=needed){
+    const nextMembers=[...project.members,normalizePerson(candidate)];
+    setProjects(prev=>prev.map(p=>p.id!==project.id?p:{...p,members:nextMembers,teamProfile:computeTeamProfile(nextMembers)}));
+    appendDemoProjectSystemMessage(project.id,`${candidate.username} joined the team by vote. Team roles updated.`);
+    setModal('');
+    notify(`${candidate.username} joined the team.`);
+    return;
+   }
+   const reqId=crypto.randomUUID();
+   const reqEntry={id:reqId,person:normalizePerson(candidate)};
+   setProjects(prev=>prev.map(p=>p.id!==project.id?p:{
+    ...p,
+    joinRequests:[...(p.joinRequests||[]),reqEntry],
+    votes:{...(p.votes||{}),[reqId]:{[user.id]:true}}
+   }));
+   appendDemoProjectSystemMessage(project.id,`${user.username} proposed adding ${candidate.username} by team vote.`);
+   notify(`Proposed ${candidate.username} for team vote (1/${needed} yes).`);
+  }catch(err){
+   notify(err.message||'Could not propose this member.');
+  }finally{
+   setNominateBusyId(null);
+  }
+ };
+
+ const removeJoinRequest=async reqItem=>{
+  if(!project||!reqItem?.id)return;
+  setRemovingReqId(reqItem.id);
+  try{
+   if(token){
+    await api('/projects/'+project.id+'/join-requests/'+reqItem.id,{method:'DELETE',token});
+   }
+   setProjects(prev=>prev.map(p=>{
+    if(p.id!==project.id)return p;
+    const nextVotes={...(p.votes||{})};
+    delete nextVotes[reqItem.id];
+    return {...p,joinRequests:(p.joinRequests||[]).filter(x=>x.id!==reqItem.id),votes:nextVotes};
+   }));
+   notify(`Removed ${reqItem.person?.username||'candidate'} from the voting queue.`);
+  }catch(err){
+   notify(err.message||'Could not remove candidate.');
+  }finally{
+   setRemovingReqId(null);
+  }
+ };
+
+ const applyDemoVote=(requestId,voterId,approve)=>{
+  if(!project)return;
+  let toastText='';
   setProjects(prev=>prev.map(p=>{
    if(p.id!==project.id)return p;
    const votes={...(p.votes||{})};
-   votes[candidateId]={...(votes[candidateId]||{}),[user.id]:approve};
-   const jr=p.joinRequests?.find(x=>x.id===candidateId);
+   const nextRow={...(votes[requestId]||{}),[voterId]:approve};
+   votes[requestId]=nextRow;
+   const jr=p.joinRequests?.find(x=>x.id===requestId);
    if(!jr)return {...p,votes};
-   const total=p.members.length,allVotes=Object.keys(votes[candidateId]).length,yes=Object.values(votes[candidateId]).filter(Boolean).length;
-   const chosen=p.joinRequests?.find(x=>x.person.id===selectedByServer?.id);
-   const selectedLocal=Boolean(chosen)||(!token&&yes>total/2);
-   if(selectedLocal){
-    const winner=chosen||jr;
-    const nextMembers=updatedServerTeam?.members?.length
-     ? normalizeTeamMembers(updatedServerTeam.members)
-     : [...p.members,winner.person];
+   const memberIds=new Set(p.members.map(m=>m.id));
+   const activeEntries=Object.entries(nextRow).filter(([id])=>memberIds.has(id));
+   const total=p.members.length;
+   const needed=Math.floor(total/2)+1;
+   const yes=activeEntries.filter(([,v])=>v).length;
+   if(yes>=needed){
+    const nextMembers=[...p.members,jr.person];
+    delete votes[requestId];
+    toastText=`${jr.person.username} joined the team by majority vote (${yes}/${total} yes). Team roles updated.`;
+    appendDemoProjectSystemMessage(p.id,toastText);
     return {
      ...p,
      members:nextMembers,
-     teamProfile:updatedServerTeam?.teamProfile||computeTeamProfile(nextMembers),
-     joinRequests:p.joinRequests.filter(x=>x.id!==winner.id),
+     teamProfile:computeTeamProfile(nextMembers),
+     joinRequests:p.joinRequests.filter(x=>x.id!==requestId),
      votes
     };
    }
-   const rejected=!token&&allVotes===total&&yes<=total/2;
-   return {...p,votes,joinRequests:rejected?p.joinRequests.filter(x=>x.id!==candidateId):p.joinRequests};
+   if(activeEntries.length>=total&&yes<needed){
+    delete votes[requestId];
+    toastText=`Vote closed for ${jr.person.username} (${yes}/${total} yes — majority not reached).`;
+    appendDemoProjectSystemMessage(p.id,toastText);
+    return {
+     ...p,
+     joinRequests:p.joinRequests.filter(x=>x.id!==requestId),
+     votes
+    };
+   }
+   toastText=`Vote recorded (${yes}/${needed} yes needed · ${activeEntries.length}/${total} voted).`;
+   return {...p,votes};
   }));
-  notify(selectedByServer?'The team selected '+selectedByServer.username+' and updated team roles.':'Your vote was recorded. The team is waiting for the remaining votes.');
+  if(toastText)notify(toastText);
+ };
+
+ const voteFor=async(requestId,approve)=>{
+  if(!project)return;
+  if(!token){
+   applyDemoVote(requestId,user.id,approve);
+   return;
+  }
+  setVoteBusyId(requestId);
+  try{
+   const result=await api('/projects/'+project.id+'/join-requests/'+requestId+'/vote',{method:'POST',token,body:{approve}});
+   if(result?.outcome==='approved'){
+    const winner=result.selected;
+    const updatedTeam=result.team;
+    setProjects(prev=>prev.map(p=>{
+     if(p.id!==project.id)return p;
+     const jr=p.joinRequests?.find(x=>x.id===requestId);
+     const nextMembers=updatedTeam?.members?.length
+      ? normalizeTeamMembers(updatedTeam.members)
+      : [...p.members,normalizePerson(winner||jr?.person)].filter(Boolean);
+     const nextVotes={...(p.votes||{})};
+     delete nextVotes[requestId];
+     return {
+      ...p,
+      members:nextMembers,
+      teamProfile:updatedTeam?.teamProfile||computeTeamProfile(nextMembers),
+      joinRequests:(p.joinRequests||[]).filter(x=>x.id!==requestId),
+      votes:nextVotes
+     };
+    }));
+    loadProjectMessages(project.id,token,true);
+    loadAvailablePeople(token,true);
+    notify(`${winner?.username||'New member'} joined the team by majority vote! Combined team roles updated.`);
+   }else if(result?.outcome==='rejected'){
+    setProjects(prev=>prev.map(p=>{
+     if(p.id!==project.id)return p;
+     const nextVotes={...(p.votes||{})};
+     delete nextVotes[requestId];
+     return {...p,joinRequests:(p.joinRequests||[]).filter(x=>x.id!==requestId),votes:nextVotes};
+    }));
+    loadProjectMessages(project.id,token,true);
+    notify(`Vote closed for ${result.candidate?.username||'candidate'} — majority not reached.`);
+   }else if(result?.outcome==='unavailable'){
+    setProjects(prev=>prev.map(p=>{
+     if(p.id!==project.id)return p;
+     const nextVotes={...(p.votes||{})};
+     delete nextVotes[requestId];
+     return {...p,joinRequests:(p.joinRequests||[]).filter(x=>x.id!==requestId),votes:nextVotes};
+    }));
+    loadProjectMessages(project.id,token,true);
+    notify(`${result.candidate?.username||'That candidate'} already joined another active project.`);
+   }else{
+    setProjects(prev=>prev.map(p=>{
+     if(p.id!==project.id)return p;
+     const nextVotes={...(p.votes||{}),[requestId]:result?.votes||{...(p.votes?.[requestId]||{}),[user.id]:approve}};
+     return {...p,votes:nextVotes};
+    }));
+    const t=result?.tally;
+    notify(t
+     ? `Your ${approve?'Yes':'No'} vote was saved (${t.yes}/${t.needed} yes needed · ${t.voted}/${t.total} voted).`
+     : 'Your vote was saved. Waiting for teammates.');
+   }
+  }catch(err){
+   notify(err.message||'Vote was not saved.');
+  }finally{
+   setVoteBusyId(null);
+  }
  };
 
  const addDemoJoinRequest=()=>{
-  const candidate=available.find(p=>!project.members.some(m=>m.id===p.id));
+  const candidate=available.find(p=>!project.members.some(m=>m.id===p.id)&&!(project.joinRequests||[]).some(j=>j.person?.id===p.id));
   if(!candidate)return notify('No available sample members remain.');
   const request={id:crypto.randomUUID(),person:candidate};
   setProjects(prev=>prev.map(p=>p.id===project.id?{...p,joinRequests:[...(p.joinRequests||[]),request]}:p));
+  appendDemoProjectSystemMessage(project.id,`${candidate.username} asked to join the team. Vote in My project.`);
  };
 
  const showReport=()=>{setReportText('');setModal('report');};
@@ -1895,6 +2308,44 @@ export default function App(){
   ).slice(0,25);
  },[activeAvailablePool,composeQuery,user?.id]);
 
+ const nominateCandidates=useMemo(()=>{
+  if(!project)return [];
+  const memberIds=new Set((project.members||[]).map(m=>m.id));
+  const waitingIds=new Set((project.joinRequests||[]).map(j=>j.person?.id).filter(Boolean));
+  const q=nominateQuery.trim().toLowerCase();
+  const tp=activeTeamProfile||computeTeamProfile(project.members||[]);
+  const rows=activeAvailablePool
+   .filter(p=>p.id!==user?.id&&!memberIds.has(p.id))
+   .filter(p=>!q||
+    p.username.toLowerCase().includes(q)||
+    (p.about||'').toLowerCase().includes(q)||
+    (p.skills||[]).some(s=>s.role.toLowerCase().includes(q))
+   )
+   .map(p=>{
+    const match=evaluateTeamMatch(p,tp);
+    const hasConflict=match.reason==='team_prohibits_user_role'||match.reason==='user_prohibits_team_required'||match.reason==='user_prohibits_team_offered';
+    const conflictText=match.reason==='team_prohibits_user_role'
+     ? `Holds team-prohibited role (${(match.conflicts||[]).join(', ')})`
+     : match.reason==='user_prohibits_team_required'
+      ? `Prohibits team required role (${(match.conflicts||[]).join(', ')})`
+      : match.reason==='user_prohibits_team_offered'
+       ? `Prohibits team offered role (${(match.conflicts||[]).join(', ')})`
+       : '';
+    return {person:p,match,hasConflict,conflictText,inQueue:waitingIds.has(p.id)};
+   })
+   .filter(row=>!nominateHideConflicts||!row.hasConflict);
+  rows.sort((a,b)=>{
+   if(a.hasConflict!==b.hasConflict)return a.hasConflict?1:-1;
+   const ar=a.match?.fillsRequired?2:(a.match?.eligible?1:0);
+   const br=b.match?.fillsRequired?2:(b.match?.eligible?1:0);
+   if(br!==ar)return br-ar;
+   return byRating(a.person,b.person)||a.person.username.localeCompare(b.person.username);
+  });
+  return rows.slice(0,40);
+ },[project,activeAvailablePool,user?.id,nominateQuery,nominateHideConflicts,activeTeamProfile]);
+
+ const waitingVoteCount=project?.joinRequests?.length||0;
+
  if(view==='auth'){
   return (
    <div className="auth-shell">
@@ -1936,12 +2387,14 @@ export default function App(){
        onClick={()=>{
         if(!user.profileComplete)return notify('Finish your profile before exploring ProjectCrew.');
         if(key==='project'&&!project)return notify('No active project yet.');
+        if(key==='messages'&&project){openProjectChat();return;}
         setView(key);
        }}
       >
        <span>{title}</span>
        {key==='invites'&&pendingReceivedCount>0&&<span className="nav-badge" aria-label={`${pendingReceivedCount} pending invitations`}>{pendingReceivedCount}</span>}
        {key==='teams'&&!project&&allSuggestedTeams.length>0&&<span className="nav-badge subtle-badge" aria-label={`${allSuggestedTeams.length} recommended teams`}>{allSuggestedTeams.length}</span>}
+       {key==='project'&&waitingVoteCount>0&&<span className="nav-badge" aria-label={`${waitingVoteCount} waiting team votes`}>{waitingVoteCount}</span>}
       </button>
      ))}
     </nav>
@@ -2256,6 +2709,8 @@ export default function App(){
           inviteState={getInviteStateForPerson(p.id)}
           onOpenInvites={openInvites}
           isTeamInvite={Boolean(project)}
+          isWaitingVote={Boolean(project&&(project.joinRequests||[]).some(j=>j.person?.id===p.id))}
+          onNominate={project?nominatePerson:undefined}
           onOpen={openProfile}
           onInvite={invitePerson}
          />
@@ -2599,118 +3054,395 @@ export default function App(){
      </>
     )}
 
-    {view==='project'&&(project?(
-     <>
-      <div className="welcome">
-       <div>
-        <div className="eyebrow">Active team  |  {project.members.length} {project.members.length===1?'member':'members'}{activeTeamProfile?.avgRating>0?`  |  ★ ${activeTeamProfile.avgRating.toFixed(1)} avg`:''}</div>
-        <h1>{project.name}</h1>
-        <p>{project.idea}</p>
-       </div>
-       <div className="actions">
-        <button className="button" onClick={()=>setView('messages')}>Project chat</button>
-        <button className="button" onClick={()=>finishProject('completed')}>Finish project</button>
-        <button className="button ghost" onClick={()=>finishProject('dissolved')}>Dissolve group</button>
-        <button className="button ghost" onClick={leaveProject}>Leave project</button>
-       </div>
-      </div>
-
-      <section className="panel team-profile-panel">
-       <div className="sectionhead">
+    {view==='project'&&(project?(()=>{
+     const totalMembers=project.members.length;
+     const neededYes=Math.floor(totalMembers/2)+1;
+     const activeMemberIds=new Set(project.members.map(m=>m.id));
+     return (
+      <>
+       <div className="welcome">
         <div>
-         <h2>Combined team role profile</h2>
-         <p className="tiny-muted">Automatically combines offered roles, open required roles, optional roles, and prohibited roles from every active team member.</p>
+         <div className="eyebrow">Active team  |  {totalMembers} {totalMembers===1?'member':'members'}{activeTeamProfile?.avgRating>0?`  |  ★ ${activeTeamProfile.avgRating.toFixed(1)} avg`:''}</div>
+         <h1>{project.name}</h1>
+         <p>{project.idea}</p>
         </div>
-        <span className="tag need">Live matchmaking profile</span>
+        <div className="actions">
+         <button type="button" className="button" onClick={openProjectChat}>Project chat</button>
+         <button type="button" className="button light" onClick={openNominateModal}>+ Add by vote</button>
+         <button type="button" className="button ghost" onClick={()=>finishProject('completed')}>Finish project</button>
+         <button type="button" className="button ghost" onClick={()=>finishProject('dissolved')}>Dissolve group</button>
+         <button type="button" className="button ghost" onClick={leaveProject}>Leave project</button>
+        </div>
        </div>
-       <TeamProfileBreakdown teamProfile={activeTeamProfile}/>
-      </section>
 
-      <div className="project-layout">
-       <section className="panel">
-        <div className="sectionhead"><h2>Team members</h2><span>Ratings  |  roles</span></div>
-        {project.members.map(m=>(
-         <button className="member-row" key={m.id} onClick={()=>openProfile(m)}>
-          <span className="person-avatar">{m.username.slice(0,2).toUpperCase()}</span>
-          <span className="member-row-copy">
-           <b>{m.username}{m.id===user.id?' (you)':''}</b>
-           {m.skills?.length>0&&<small>{m.skills.map(s=>`${s.role} ${s.selfRating}★`).join(' · ')}</small>}
-          </span>
-          <span className="ratingbox">★ {shownRating(m)}  |  {m.completedProjects||0} proj</span>
-         </button>
-        ))}
-        <div className="idea-box"><b>Project idea</b><p>{project.idea}</p></div>
-        <button className="button light" onClick={()=>setView('search')}>Find another person</button>
+       <section className="panel team-profile-panel">
+        <div className="sectionhead">
+         <div>
+          <h2>Combined team role profile</h2>
+          <p className="tiny-muted">Automatically combines offered roles, open required roles, optional roles, and prohibited roles from every active team member.</p>
+         </div>
+         <span className="tag need">Live matchmaking profile</span>
+        </div>
+        <TeamProfileBreakdown teamProfile={activeTeamProfile}/>
        </section>
-       <section className="panel">
-        <div className="sectionhead"><h2>People asking to join</h2><span>Majority vote</span></div>
-        {(project.joinRequests||[]).length
-         ? project.joinRequests.map(j=>{
-            const votes=project.votes?.[j.id]||{};
-            return (
-             <div className="join-candidate" key={j.id}>
-              <button className="join-person" onClick={()=>openProfile(j.person)}>
-               <b>{j.person.username}</b>
-               <span>★ {shownRating(j.person)}  |  {j.person.completedProjects||0} projects</span>
-              </button>
-              {j.person.skills?.length>0&&(
-               <div className="tags" style={{margin:'6px 0'}}>
-                {j.person.skills.slice(0,4).map(s=>(
-                 <span className="tag role-star-tag" key={s.role}>{s.role} <StarIcon filled size={10}/> {s.selfRating}/5</span>
-                ))}
-               </div>
-              )}
-              <p>{Object.values(votes).filter(Boolean).length} yes votes  |  {project.members.length} members</p>
-              <div className="actions">
-               <button className="button light small" onClick={()=>voteFor(j.id,true)}>Vote yes</button>
-               <button className="button ghost small" onClick={()=>voteFor(j.id,false)}>Vote no</button>
-              </div>
-             </div>
-            );
-           })
-         : <div className="empty compact-empty">No one is waiting to join.</div>}
-        {!token&&<button className="button ghost small" onClick={addDemoJoinRequest}>Add a sample join request</button>}
-        <p className="muted tiny">Each member votes. A majority wins; when a member joins, the team's offered, required, optional, and prohibited roles update automatically.</p>
-       </section>
-      </div>
-     </>
-    ):<div className="empty"><b>No active team yet.</b><p className="muted">Accept an invitation to form a team, or request to join one in Team suggestions.</p><button className="button light small" onClick={()=>setView('teams')}>Browse Team suggestions</button></div>)}
 
-    {view==='messages'&&(
-     <>
-      <div className="welcome"><div><div className="eyebrow">Messages</div><h1>Conversations.</h1><p>"Chat first" starts a conversation without joining a project.</p></div></div>
-      {threads.length?(
-       <div className="chat-layout">
-        <aside className="panel thread-list">
-         {threads.map(t=>(
-          <button className={selectedThread===t.id?'thread active-thread':'thread'} key={t.id} onClick={()=>setSelectedThread(t.id)}>
-           {t.members.find(m=>m.id!==user.id)?.username||'Project crew'}
-           <small>{t.kind==='chat-only'?'Chat first':'Project chat'}</small>
+       <div className="project-layout">
+        <section className="panel">
+         <div className="sectionhead"><h2>Team members ({totalMembers})</h2><span>Ratings  |  roles</span></div>
+         {project.members.map(m=>(
+          <button type="button" className="member-row" key={m.id} onClick={()=>openProfile(m)}>
+           <span className="person-avatar">{m.username.slice(0,2).toUpperCase()}</span>
+           <span className="member-row-copy">
+            <b>{m.username}{m.id===user.id?' (you)':''}</b>
+            {m.skills?.length>0&&<small>{m.skills.map(s=>`${s.role} ${s.selfRating}★`).join(' · ')}</small>}
+           </span>
+           <span className="ratingbox">★ {shownRating(m)}  |  {m.completedProjects||0} proj</span>
           </button>
          ))}
-        </aside>
-        <section className="panel chat-panel">
-         <div className="chat-head">
+         <div className="idea-box"><b>Project idea</b><p>{project.idea}</p></div>
+         <div className="actions">
+          <button type="button" className="button light small" onClick={openNominateModal}>+ Propose person to vote</button>
+          <button type="button" className="button ghost small" onClick={()=>setView('search')}>Browse Search people</button>
+         </div>
+        </section>
+
+        <section className="panel">
+         <div className="sectionhead vote-head">
           <div>
-           <b>{activeThread?.members.filter(m=>m.id!==user.id).map(m=>m.username).join(', ')}</b>
-           <small>{activeThread?.kind==='chat-only'?'Chat first  |  no active project':'Project conversation'}</small>
+           <h2>Add people by voting</h2>
+           <span className="tiny-muted">Majority rule: needs <b>{neededYes}</b> of <b>{totalMembers}</b> yes</span>
+          </div>
+          <div className="actions">
+           {token&&(
+            <button type="button" className="button ghost small" onClick={()=>loadCurrentProject(token)}>Refresh</button>
+           )}
+           <button type="button" className="button small" onClick={openNominateModal}>+ Propose</button>
           </div>
          </div>
-         <div className="chat-log">
-          {(activeThread?.messages||[]).map((m,i)=>(
-           <div className={m.from===user.username?'bubble mine':'bubble'} key={i}><b>{m.from}</b><p>{m.text}</p></div>
-          ))}
-         </div>
-         <div className="chat-send">
-          <input value={message} onChange={e=>setMessage(e.target.value)} onKeyDown={e=>e.key==='Enter'&&sendMessage()} placeholder="Write a message..."/>
-          <button className="button" onClick={sendMessage}>Send</button>
-         </div>
-         <div className="chat-safety">Demo messages stay in this browser and are not end-to-end encrypted. Don't share private contact details.</div>
+         {(project.joinRequests||[]).length
+          ? project.joinRequests.map(j=>{
+             const rawVotes=project.votes?.[j.id]||{};
+             const activeVotes=Object.entries(rawVotes).filter(([vid])=>activeMemberIds.has(vid));
+             const yesCount=activeVotes.filter(([,v])=>v).length;
+             const noCount=activeVotes.filter(([,v])=>!v).length;
+             const myVote=Object.prototype.hasOwnProperty.call(rawVotes,user.id)?rawVotes[user.id]:null;
+             const pct=Math.min(100,Math.round((yesCount/Math.max(1,neededYes))*100));
+             const candMatch=activeTeamProfile?evaluateTeamMatch(j.person,activeTeamProfile):null;
+             const busy=voteBusyId===j.id||removingReqId===j.id;
+             return (
+              <div className="join-candidate vote-card" key={j.id}>
+               <div className="vote-card-top">
+                <button type="button" className="join-person" onClick={()=>openProfile(j.person)}>
+                 <span className="person-avatar vote-avatar">{(j.person.username||'M').slice(0,2).toUpperCase()}</span>
+                 <span className="member-row-copy">
+                  <b>{j.person.username}</b>
+                  <small>★ {shownRating(j.person)}  |  {j.person.completedProjects||0} projects</small>
+                 </span>
+                </button>
+                <button
+                 type="button"
+                 className="textbtn vote-remove-btn"
+                 disabled={busy}
+                 onClick={()=>removeJoinRequest(j)}
+                >
+                 {removingReqId===j.id?'Removing...':'Remove'}
+                </button>
+               </div>
+
+               {candMatch?.eligible&&(
+                <div className="vote-fit-strip">
+                 <span className={`match-type-badge ${candMatch.fillsRequired?'req':'opt'}`}>
+                  {candMatch.fillsRequired?'Fills required role':'Fills optional role'}
+                 </span>
+                 <small>
+                  {[...(candMatch.matchedTeamRequired||[]),...(candMatch.matchedTeamOptional||[])].map(x=>x.role).slice(0,3).join(', ')}
+                 </small>
+                </div>
+               )}
+
+               {j.person.skills?.length>0&&(
+                <div className="tags vote-tags">
+                 {j.person.skills.slice(0,4).map(s=>(
+                  <span className="tag role-star-tag" key={s.role}>{s.role} <StarIcon filled size={10}/> {s.selfRating}/5</span>
+                 ))}
+                </div>
+               )}
+
+               <div className="vote-tally-row">
+                <div className="vote-tally-label">
+                 <span><b>{yesCount}</b> yes · <b>{noCount}</b> no</span>
+                 <span>{activeVotes.length}/{totalMembers} voted · needs {neededYes} yes</span>
+                </div>
+                <div className="coveragebar"><i style={{width:`${pct}%`}}/></div>
+               </div>
+
+               <div className="vote-member-chips">
+                {project.members.map(m=>{
+                 const mv=Object.prototype.hasOwnProperty.call(rawVotes,m.id)?rawVotes[m.id]:null;
+                 return (
+                  <span key={m.id} className={`vote-chip${mv===true?' yes':mv===false?' no':''}`}>
+                   {m.username}{m.id===user.id?' (you)':''}: {mv===true?'Yes':mv===false?'No':'Waiting'}
+                  </span>
+                 );
+                })}
+               </div>
+
+               <div className="actions vote-actions">
+                <button
+                 type="button"
+                 className={`button small ${myVote===true?'vote-btn-yes-active':'light'}`}
+                 disabled={busy}
+                 onClick={()=>voteFor(j.id,true)}
+                >
+                 {myVote===true?'✓ Voted yes':'Vote yes'}
+                </button>
+                <button
+                 type="button"
+                 className={`button small ${myVote===false?'vote-btn-no-active':'ghost'}`}
+                 disabled={busy}
+                 onClick={()=>voteFor(j.id,false)}
+                >
+                 {myVote===false?'✕ Voted no':'Vote no'}
+                </button>
+               </div>
+
+               {!token&&project.members.filter(m=>m.id!==user.id).length>0&&(
+                <div className="demo-vote-sim">
+                 <small>Demo preview — simulate teammate votes:</small>
+                 <div className="actions">
+                  {project.members.filter(m=>m.id!==user.id).map(m=>(
+                   <span key={m.id} className="demo-sim-group">
+                    <span>{m.username}:</span>
+                    <button type="button" className="textbtn" onClick={()=>applyDemoVote(j.id,m.id,true)}>Yes</button>
+                    <button type="button" className="textbtn" onClick={()=>applyDemoVote(j.id,m.id,false)}>No</button>
+                   </span>
+                  ))}
+                 </div>
+                </div>
+               )}
+              </div>
+             );
+            })
+          : (
+           <div className="empty compact-empty">
+            <b>No active votes right now.</b>
+            <p className="tiny-muted">Click <b>+ Propose</b> to nominate an available person, or wait for incoming team join requests.</p>
+           </div>
+          )}
+         {!token&&<button type="button" className="button ghost small" onClick={addDemoJoinRequest}>Add a sample join request</button>}
+         <p className="muted tiny">Once <b>{neededYes}</b> {neededYes===1?'member votes':'members vote'} yes, the candidate joins automatically and the team's combined roles refresh. If everyone votes without a majority, the vote closes.</p>
         </section>
        </div>
-      ):<div className="empty"><b>No conversations yet.</b>Accept an invite or choose "Chat first".</div>}
-     </>
-    )}
+
+       <section className="panel inline-chat-panel">
+        <div className="chat-head">
+         <div>
+          <h2>Active project chat</h2>
+          <small>{project.members.map(m=>m.username).join(', ')}  ·  {totalMembers} {totalMembers===1?'member':'members'}</small>
+         </div>
+         <div className="actions">
+          {token&&(
+           <button type="button" className="button ghost small" disabled={chatLoading} onClick={()=>loadProjectMessages(project.id,token,false)}>
+            {chatLoading?'Loading...':'Refresh'}
+           </button>
+          )}
+          <button type="button" className="button light small" onClick={openProjectChat}>Full view</button>
+         </div>
+        </div>
+        {chatError&&<div className="chat-error-bar">{chatError}</div>}
+        <div className="chat-log inline-chat-log" ref={inlineChatLogRef}>
+         {chatLoading&&!activeProjectMessages.length?(
+          <div className="chat-empty-state">Loading project messages...</div>
+         ):activeProjectMessages.length?(
+          activeProjectMessages.map(m=>{
+           if(m.kind==='system'){
+            return (
+             <div className="chat-system-pill" key={m.id}>
+              <span>{m.body}</span>
+              {m.createdAt&&<time>{formatChatTime(m.createdAt)}</time>}
+             </div>
+            );
+           }
+           const isMine=(m.senderId&&m.senderId===user.id)||m.senderName===user.username;
+           return (
+            <div className={isMine?'chat-row mine':'chat-row'} key={m.id}>
+             {!isMine&&<span className="chat-avatar">{(m.senderName||'M').slice(0,2).toUpperCase()}</span>}
+             <div className={isMine?'bubble mine':'bubble'}>
+              <div className="bubble-meta">
+               <b>{isMine?'You':m.senderName}</b>
+               {m.createdAt&&<time>{formatChatTime(m.createdAt)}</time>}
+              </div>
+              <p>{m.body}</p>
+             </div>
+            </div>
+           );
+          })
+         ):(
+          <div className="chat-empty-state">
+           <b>Start the conversation</b>
+           <span>Say hello to your teammates and coordinate your next milestone.</span>
+          </div>
+         )}
+        </div>
+        <form className="chat-send" onSubmit={e=>{e.preventDefault();sendProjectMessage(message);}}>
+         <input
+          value={message}
+          maxLength={2000}
+          disabled={chatSending}
+          onChange={e=>setMessage(e.target.value)}
+          placeholder={`Message ${project.name}...`}
+         />
+         <button type="submit" className="button" disabled={chatSending||!message.trim()}>
+          {chatSending?'Sending...':'Send'}
+         </button>
+        </form>
+        <div className="chat-safety">
+         {token
+          ? (chatPersisted===false
+             ? 'Live team chat is synced across all active members in this server session. Run the project_messages SQL in Supabase to persist history across restarts.'
+             : 'Live team chat synced automatically with your active project members. Keep private contact details safe.')
+          : 'Demo mode: messages are saved locally in this browser.'}
+        </div>
+       </section>
+      </>
+     );
+    })():<div className="empty"><b>No active team yet.</b><p className="muted">Accept an invitation to form a team, or request to join one in Team suggestions.</p><button type="button" className="button light small" onClick={()=>setView('teams')}>Browse Team suggestions</button></div>)}
+
+    {view==='messages'&&(()=>{
+     const isLiveProjectThread=Boolean(activeThread?.kind==='project'&&project&&activeThread.projectId===project.id);
+     const shownMessages=isLiveProjectThread
+      ? activeProjectMessages
+      : (activeThread?.messages||[]).map((m,i)=>({
+         id:m.id||`local-${i}`,
+         senderId:m.senderId||null,
+         senderName:m.senderName||m.from||'Member',
+         body:m.body??m.text??'',
+         kind:m.kind||(m.from==='ProjectCrew'?'system':'message'),
+         createdAt:m.createdAt||null
+        }));
+     return (
+      <>
+       <div className="welcome">
+        <div>
+         <div className="eyebrow">Messages</div>
+         <h1>Conversations.</h1>
+         <p>Chat with your active project team in real time, or use "Chat first" before forming a group.</p>
+        </div>
+        {project&&(
+         <div className="actions">
+          <button type="button" className="button light small" onClick={()=>setView('project')}>Back to My project</button>
+         </div>
+        )}
+       </div>
+       {threads.length?(
+        <div className="chat-layout">
+         <aside className="panel thread-list">
+          {threads.map(t=>{
+           const isProj=t.kind==='project';
+           const title=isProj
+            ? (t.name||project?.name||'Active project')
+            : (t.members.find(m=>m.id!==user.id)?.username||'Direct chat');
+           return (
+            <button
+             type="button"
+             className={activeThread?.id===t.id?'thread active-thread':'thread'}
+             key={t.id}
+             onClick={()=>{
+              setSelectedThread(t.id);
+              if(isProj&&token&&t.projectId)loadProjectMessages(t.projectId,token,false);
+             }}
+            >
+             <span className="thread-title">{title}</span>
+             <small>{isProj?`Project chat · ${(t.members||[]).length} members`:'Chat first'}</small>
+            </button>
+           );
+          })}
+         </aside>
+         <section className="panel chat-panel">
+          <div className="chat-head">
+           <div>
+            <b>
+             {isLiveProjectThread
+              ? (project.name||'Active project')
+              : (activeThread?.members.filter(m=>m.id!==user.id).map(m=>m.username).join(', ')||'Conversation')}
+            </b>
+            <small>
+             {isLiveProjectThread
+              ? `Active team: ${project.members.map(m=>m.username).join(', ')}`
+              : 'Chat first  |  no active project'}
+            </small>
+           </div>
+           {isLiveProjectThread&&token&&(
+            <button
+             type="button"
+             className="button ghost small"
+             disabled={chatLoading}
+             onClick={()=>loadProjectMessages(project.id,token,false)}
+            >
+             {chatLoading?'Loading...':'Refresh'}
+            </button>
+           )}
+          </div>
+          {isLiveProjectThread&&chatError&&<div className="chat-error-bar">{chatError}</div>}
+          <div className="chat-log" ref={chatLogRef}>
+           {isLiveProjectThread&&chatLoading&&!shownMessages.length?(
+            <div className="chat-empty-state">Loading project messages...</div>
+           ):shownMessages.length?(
+            shownMessages.map(m=>{
+             if(m.kind==='system'){
+              return (
+               <div className="chat-system-pill" key={m.id}>
+                <span>{m.body}</span>
+                {m.createdAt&&<time>{formatChatTime(m.createdAt)}</time>}
+               </div>
+              );
+             }
+             const isMine=(m.senderId&&m.senderId===user.id)||m.senderName===user.username;
+             return (
+              <div className={isMine?'chat-row mine':'chat-row'} key={m.id}>
+               {!isMine&&<span className="chat-avatar">{(m.senderName||'M').slice(0,2).toUpperCase()}</span>}
+               <div className={isMine?'bubble mine':'bubble'}>
+                <div className="bubble-meta">
+                 <b>{isMine?'You':m.senderName}</b>
+                 {m.createdAt&&<time>{formatChatTime(m.createdAt)}</time>}
+                </div>
+                <p>{m.body}</p>
+               </div>
+              </div>
+             );
+            })
+           ):(
+            <div className="chat-empty-state">
+             <b>No messages yet</b>
+             <span>Write the first message below to get the conversation going.</span>
+            </div>
+           )}
+          </div>
+          <form className="chat-send" onSubmit={e=>{e.preventDefault();sendMessage();}}>
+           <input
+            value={message}
+            maxLength={2000}
+            disabled={isLiveProjectThread&&chatSending}
+            onChange={e=>setMessage(e.target.value)}
+            placeholder="Write a message..."
+           />
+           <button type="submit" className="button" disabled={(isLiveProjectThread&&chatSending)||!message.trim()}>
+            {isLiveProjectThread&&chatSending?'Sending...':'Send'}
+           </button>
+          </form>
+          <div className="chat-safety">
+           {isLiveProjectThread&&token
+            ? (chatPersisted===false
+               ? 'Live team chat is synced across signed-in teammates this session. Create public.project_messages in Supabase to save history across restarts.'
+               : 'Live team chat is synced automatically with all current project members. Avoid sharing private contact details.')
+            : 'Demo / chat-first messages stay in this browser and are not end-to-end encrypted.'}
+          </div>
+         </section>
+        </div>
+       ):<div className="empty"><b>No conversations yet.</b><p className="muted">Accept an invitation to open your active project chat, or choose "Chat first" on an invite.</p></div>}
+      </>
+     );
+    })()}
 
     {view==='projects'&&(
      <>
@@ -2767,13 +3499,20 @@ export default function App(){
       <div><strong>{selected.completedProjects||0}</strong><span>Projects completed</span></div>
      </div>
      <div className="modalfoot">
-      <button className="button ghost" onClick={()=>setModal('')}>Close</button>
-      {selected.id!==user.id&&(
+      <button type="button" className="button ghost" onClick={()=>setModal('')}>Close</button>
+      {selected.id!==user.id&&project&&!project.members.some(m=>m.id===selected.id)&&(
+       (project.joinRequests||[]).some(j=>j.person?.id===selected.id)
+        ? <button type="button" className="button light" onClick={()=>{setModal('');setView('project');}}>View in vote queue</button>
+        : <button type="button" className="button light" disabled={nominateBusyId===selected.id} onClick={async()=>{await nominatePerson(selected);setModal('');}}>
+           {nominateBusyId===selected.id?'Proposing...':'Propose for vote'}
+          </button>
+      )}
+      {selected.id!==user.id&&(!project||!project.members.some(m=>m.id===selected.id))&&(
        getInviteStateForPerson(selected.id)==='sent'
-        ? <button className="button invite-sent-btn" onClick={()=>{setModal('');openInvites('sent');}}>View sent invite</button>
+        ? <button type="button" className="button invite-sent-btn" onClick={()=>{setModal('');openInvites('sent');}}>View sent invite</button>
         : getInviteStateForPerson(selected.id)==='received'
-         ? <button className="button light" onClick={()=>{setModal('');openInvites('received');}}>Respond to invite</button>
-         : <button className="button" onClick={()=>invitePerson(selected)}>{project?'Invite to team':'Invite to project'}</button>
+         ? <button type="button" className="button light" onClick={()=>{setModal('');openInvites('received');}}>Respond to invite</button>
+         : <button type="button" className="button" onClick={()=>invitePerson(selected)}>{project?'Invite to team':'Invite to project'}</button>
       )}
      </div>
      {selected.id!==user.id&&<button className="textbtn report" onClick={showReport}>Report profile</button>}
@@ -2975,6 +3714,74 @@ export default function App(){
         </button>
        )
       )}
+     </div>
+    </Modal>
+   )}
+
+   {modal==='nominate'&&project&&(
+    <Modal onClose={()=>setModal('')}>
+     <h2>Propose someone to add by vote</h2>
+     <p>Pick an available member to put up for a majority team vote ({Math.floor(project.members.length/2)+1} of {project.members.length} yes needed). Your Yes vote is counted automatically.</p>
+     <div className="nominate-controls">
+      <input
+       value={nominateQuery}
+       onChange={e=>setNominateQuery(e.target.value)}
+       placeholder="Search by username, role, or bio..."
+       autoFocus
+      />
+      <label className="nominate-toggle">
+       <input
+        type="checkbox"
+        checked={nominateHideConflicts}
+        onChange={e=>setNominateHideConflicts(e.target.checked)}
+       />
+       <span>Hide prohibited-role conflicts</span>
+      </label>
+     </div>
+     <div className="nominate-list">
+      {searchLoading&&!nominateCandidates.length?(
+       <div className="empty compact-empty">Loading available members...</div>
+      ):nominateCandidates.length?(
+       nominateCandidates.map(({person:p,match,hasConflict,conflictText,inQueue})=>(
+        <div className={`nominate-row${hasConflict?' conflicted':''}`} key={p.id}>
+         <span className="person-avatar vote-avatar">{(p.username||'M').slice(0,2).toUpperCase()}</span>
+         <div className="nominate-copy">
+          <div className="nominate-title-row">
+           <b>{p.username}</b>
+           <span className="tiny-muted">★ {shownRating(p)} · {p.completedProjects||0} proj</span>
+           {!hasConflict&&match?.fillsRequired&&<span className="match-type-badge req">Fills required</span>}
+           {!hasConflict&&!match?.fillsRequired&&match?.eligible&&<span className="match-type-badge opt">Fills optional</span>}
+          </div>
+          {p.skills?.length>0&&(
+           <small className="nominate-skills">{p.skills.slice(0,4).map(s=>`${s.role} ${s.selfRating}★`).join(' · ')}</small>
+          )}
+          {hasConflict&&<small className="nominate-conflict">{conflictText}</small>}
+         </div>
+         <div className="nominate-action">
+          {inQueue?(
+           <span className="tag need">In vote</span>
+          ):(
+           <button
+            type="button"
+            className="button small"
+            disabled={hasConflict||nominateBusyId===p.id}
+            onClick={()=>nominatePerson(p)}
+           >
+            {nominateBusyId===p.id?'Adding...':'Propose'}
+           </button>
+          )}
+         </div>
+        </div>
+       ))
+      ):(
+       <div className="empty compact-empty">
+        <b>No matching available members.</b>
+        <p className="tiny-muted">{nominateHideConflicts?'Try clearing your search or unchecking "Hide prohibited-role conflicts".':'Everyone available is already on your team or doesn’t match your search.'}</p>
+       </div>
+      )}
+     </div>
+     <div className="modalfoot">
+      <button type="button" className="button ghost" onClick={()=>setModal('')}>Done</button>
      </div>
     </Modal>
    )}

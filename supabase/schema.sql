@@ -84,6 +84,16 @@ create table if not exists public.join_votes (
   primary key(request_id,voter_id)
 );
 
+create table if not exists public.project_messages (
+  id uuid primary key default gen_random_uuid(),
+  project_id uuid not null references public.projects(id) on delete cascade,
+  sender_id uuid references public.profiles(id) on delete set null,
+  body text not null check (char_length(trim(body)) between 1 and 2000),
+  kind text not null default 'message' check (kind in ('message','system')),
+  created_at timestamptz not null default now()
+);
+create index if not exists project_messages_project_created on public.project_messages(project_id,created_at asc);
+
 create table if not exists public.project_ratings (
   id uuid primary key default gen_random_uuid(),
   project_id uuid not null references public.projects(id) on delete cascade,
@@ -115,6 +125,7 @@ alter table public.project_members enable row level security;
 alter table public.invites enable row level security;
 alter table public.join_requests enable row level security;
 alter table public.join_votes enable row level security;
+alter table public.project_messages enable row level security;
 alter table public.project_ratings enable row level security;
 alter table public.reports enable row level security;
 
