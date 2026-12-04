@@ -1,53 +1,2618 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import express from 'express';
 import cors from 'cors';
-import argon2 from 'argon2';
-import jwt from 'jsonwebtoken';
 import {createClient} from '@supabase/supabase-js';
 import {z} from 'zod';
+import {computeTeamProfile,evaluateTeamMatch,compareTeamSuggestions} from '../client/src/teamMatching.js';
+import {
+  computeTenureOverlap,
+  classifyRatingTargets,
+  kickVoteThreshold,
+  evaluateKickTally,
+  evaluateCloseVotes,
+  MIN_RATED_PROJECTS_FOR_PUBLIC_RATING,
+  redactProfileForViewer,
+  redactTeamProfileForViewer,
+  redactTeamMatchForViewer
+} from '../client/src/projectGovernance.js';
 
 const app=express();
-app.use(cors({origin:process.env.WEB_ORIGIN||'http://localhost:5173'}));
-app.use(express.json({limit:'300kb'}));
-const supabase=process.env.SUPABASE_URL&&process.env.SUPABASE_SERVICE_ROLE_KEY?createClient(process.env.SUPABASE_URL,process.env.SUPABASE_SERVICE_ROLE_KEY,{auth:{persistSession:false}}):null;
-const JWT_SECRET=process.env.JWT_SECRET;
-const asyncRoute=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
-const fail=(res,status,message)=>res.status(status).json({error:message});
-const skillSchema=z.array(z.object({role:z.string().min(2).max(60),specializations:z.array(z.string().min(1).max(60)).max(30)})).max(30);
-const profileSchema=z.object({about:z.string().max(500).default(''),skills:skillSchema,requirements:skillSchema});
-function safeProfile(row,skills=[],requirements=[]){return {id:row.id,username:row.username,about:row.about||'',rating:Number(row.rating||4.2),completedProjects:row.completed_projects||0,profileComplete:row.profile_complete,skills,requirements};}
-function tokenFor(profile){if(!JWT_SECRET)throw new Error('Set JWT_SECRET in the server environment.');return jwt.sign({sub:profile.id},JWT_SECRET,{expiresIn:process.env.JWT_EXPIRES_IN||'8h'});}
-async function getProfile(id){const [{data:p,error:e},s,r]=await Promise.all([supabase.from('profiles').select('id,username,about,rating,completed_projects,profile_complete').eq('id',id).maybeSingle(),supabase.from('skills').select('role,specializations').eq('profile_id',id),supabase.from('requirements').select('role,specializations').eq('profile_id',id)]);if(e)throw e;return p?safeProfile(p,s.data||[],r.data||[]):null;}
-async function currentProject(profileId){const {data,error}=await supabase.from('project_members').select('project_id,projects!inner(id,name,idea,status,created_at)').eq('profile_id',profileId).is('left_at',null).eq('projects.status','active').maybeSingle();if(error)throw error;return data?.projects||null;}
-async function auth(req,res,next){try{const value=req.headers.authorization||'';const token=value.startsWith('Bearer ')?value.slice(7):'';const payload=jwt.verify(token,JWT_SECRET);req.userId=payload.sub;next();}catch{return fail(res,401,'Please sign in again.');}}
-async function publicProfiles(ids){if(!ids.length)return [];const [p,s,r]=await Promise.all([supabase.from('profiles').select('id,username,about,rating,completed_projects,profile_complete').in('id',ids),supabase.from('skills').select('profile_id,role,specializations').in('profile_id',ids),supabase.from('requirements').select('profile_id,role,specializations').in('profile_id',ids)]);if(p.error)throw p.error;return (p.data||[]).map(row=>safeProfile(row,(s.data||[]).filter(x=>x.profile_id===row.id).map(({role,specializations})=>({role,specializations})),(r.data||[]).filter(x=>x.profile_id===row.id).map(({role,specializations})=>({role,specializations}))));}
-async function availableProfiles(exceptId){const {data:active,error}=await supabase.from('project_members').select('profile_id,projects!inner(status)').is('left_at',null).eq('projects.status','active');if(error)throw error;const busy=new Set((active||[]).map(x=>x.profile_id));const {data,error:e}=await supabase.from('profiles').select('id').eq('profile_complete',true);if(e)throw e;return publicProfiles((data||[]).map(x=>x.id).filter(id=>id!==exceptId&&!busy.has(id)));}
-function hasExactNeeds(needs,skills){return needs.length>0&&needs.every(n=>{const found=skills.find(s=>s.role.toLowerCase()===n.role.toLowerCase());return found&&(!n.specializations?.length||n.specializations.every(x=>(found.specializations||[]).some(y=>y.toLowerCase()===x.toLowerCase())));});}
-function matchCount(needs,skills){return needs.filter(n=>{const f=skills.find(s=>s.role.toLowerCase()===n.role.toLowerCase());return f&&(!n.specializations?.length||n.specializations.every(x=>f.specializations.some(y=>y.toLowerCase()===x.toLowerCase())));}).length;}
-async function refreshRating(id){const {data:projects}=await supabase.from('project_members').select('project_id,left_at,projects!inner(status)').eq('profile_id',id);const completed=[...(projects||[])].filter(x=>['completed','dissolved'].includes(x.projects.status)||x.left_at!==null).map(x=>x.project_id);let rating=4.2;if(completed.length>=3){const {data:r}=await supabase.from('project_ratings').select('project_id,score').eq('rated_id',id).in('project_id',completed);if(r?.length){const buckets=new Map();for(const row of r)buckets.set(row.project_id,[...(buckets.get(row.project_id)||[]),row.score]);const projectAverages=[...buckets.values()].map(scores=>scores.reduce((a,b)=>a+b,0)/scores.length);if(projectAverages.length)rating=projectAverages.reduce((a,b)=>a+b,0)/projectAverages.length;}}await supabase.from('profiles').update({completed_projects:completed.length,rating:Number(rating.toFixed(2))}).eq('id',id);}
+app.set('trust proxy',1);
 
-app.get('/api/health',(_req,res)=>res.json({ok:true,configured:Boolean(supabase&&JWT_SECRET)}));
-app.use('/api',(req,res,next)=>{if(!supabase||!JWT_SECRET)return fail(res,503,'Configure Supabase and JWT_SECRET in server/.env to use accounts and saved data.');next();});
-app.post('/api/auth/register',asyncRoute(async(req,res)=>{const input=z.object({username:z.string().trim().min(3).max(24).regex(/^[\p{L}\p{N}_.-]+$/u),password:z.string().min(10).max(128)}).safeParse(req.body);if(!input.success)return fail(res,400,'Use a 3–24 character username and a password of at least 10 characters.');const password_hash=await argon2.hash(input.data.password,{type:argon2.argon2id});const {data,error}=await supabase.from('profiles').insert({username:input.data.username,password_hash}).select('id,username,about,rating,completed_projects,profile_complete').single();if(error)return fail(res,error.code==='23505'?409:500,error.code==='23505'?'That username is already taken.':'Could not create your account.');const profile=safeProfile(data);res.status(201).json({token:tokenFor(profile),profile});}));
-app.post('/api/auth/login',asyncRoute(async(req,res)=>{const input=z.object({username:z.string().min(1),password:z.string().min(1)}).safeParse(req.body);if(!input.success)return fail(res,400,'Enter your username and password.');const {data,error}=await supabase.from('profiles').select('id,username,password_hash,about,rating,completed_projects,profile_complete').eq('username_key',input.data.username.trim().toLowerCase()).maybeSingle();if(error)throw error;if(!data||!(await argon2.verify(data.password_hash,input.data.password)))return fail(res,401,'Username or password was not correct.');const profile=await getProfile(data.id);res.json({token:tokenFor(profile),profile});}));
-app.get('/api/me',auth,asyncRoute(async(req,res)=>{const profile=await getProfile(req.userId);if(!profile)return fail(res,404,'Profile not found.');res.json(profile);}));
-app.put('/api/me/profile',auth,asyncRoute(async(req,res)=>{const parsed=profileSchema.safeParse(req.body);if(!parsed.success)return fail(res,400,'Check your role, specialization, and description fields.');const {about,skills,requirements}=parsed.data;const {error}=await supabase.from('profiles').update({about,profile_complete:skills.length>0}).eq('id',req.userId);if(error)throw error;await supabase.from('skills').delete().eq('profile_id',req.userId);await supabase.from('requirements').delete().eq('profile_id',req.userId);if(skills.length){const {error:e}=await supabase.from('skills').insert(skills.map(s=>({...s,profile_id:req.userId})));if(e)throw e;}if(requirements.length){const {error:e}=await supabase.from('requirements').insert(requirements.map(s=>({...s,profile_id:req.userId})));if(e)throw e;}res.json(await getProfile(req.userId));}));
-app.get('/api/people/suggestions',auth,asyncRoute(async(req,res)=>{const me=await getProfile(req.userId);if(!me?.profileComplete)return fail(res,409,'Finish your profile first.');if(await currentProject(req.userId))return res.json([]);const candidates=await availableProfiles(req.userId);const matches=candidates.map(person=>({...person,matchCount:matchCount(me.requirements,person.skills)+matchCount(person.requirements,me.skills)})).filter(person=>hasExactNeeds(me.requirements,person.skills)&&hasExactNeeds(person.requirements,me.skills));matches.sort((a,b)=>b.rating-a.rating||b.completedProjects-a.completedProjects);res.json(matches);}));
-app.get('/api/people/search',auth,asyncRoute(async(req,res)=>{if(await currentProject(req.userId))return fail(res,409,'Finish or leave your current project before searching.');const role=String(req.query.role||'').trim();const specialization=String(req.query.specialization||'').trim();let rows=await availableProfiles(req.userId);if(role)rows=rows.filter(p=>p.skills.some(s=>s.role.toLowerCase()===role.toLowerCase()&&(!specialization||s.specializations.some(x=>x.toLowerCase()===specialization.toLowerCase()))));rows.sort((a,b)=>b.rating-a.rating||b.completedProjects-a.completedProjects);res.json(rows);}));
-app.post('/api/invites',auth,asyncRoute(async(req,res)=>{const parsed=z.object({recipientId:z.string().uuid(),idea:z.string().trim().min(10).max(500),source:z.enum(['suggestion','search','team']),projectId:z.string().uuid().optional()}).safeParse(req.body);if(!parsed.success)return fail(res,400,'Add a short project idea.');if(parsed.data.recipientId===req.userId)return fail(res,400,'Choose another member.');if(await currentProject(req.userId)&&!parsed.data.projectId)return fail(res,409,'You are already working on a project.');if(await currentProject(parsed.data.recipientId))return fail(res,409,'That member is already working on a project.');const {data,error}=await supabase.from('invites').insert({sender_id:req.userId,recipient_id:parsed.data.recipientId,idea:parsed.data.idea,source:parsed.data.source,project_id:parsed.data.projectId||null}).select().single();if(error)throw error;res.status(201).json(data);}));
-app.get('/api/invites/sent',auth,asyncRoute(async(req,res)=>{const {data,error}=await supabase.from('invites').select('*,recipient:profiles!invites_recipient_id_fkey(id,username,rating,completed_projects)').eq('sender_id',req.userId).order('created_at',{ascending:false});if(error)throw error;res.json(data||[]);}));
-app.get('/api/invites',auth,asyncRoute(async(req,res)=>{const {data,error}=await supabase.from('invites').select('*,sender:profiles!invites_sender_id_fkey(id,username,rating,completed_projects)').eq('recipient_id',req.userId).eq('status','pending').order('created_at',{ascending:false});if(error)throw error;res.json(data||[]);}));
-app.post('/api/invites/:id/respond',auth,asyncRoute(async(req,res)=>{const choice=z.enum(['accept','chat_only','pass']).safeParse(req.body.choice);if(!choice.success)return fail(res,400,'Choose accept, chat only, or pass.');const {data:invite,error}=await supabase.from('invites').select('*').eq('id',req.params.id).eq('recipient_id',req.userId).eq('status','pending').maybeSingle();if(error)throw error;if(!invite)return fail(res,404,'Invite not found.');let project=null;if(choice.data==='accept'){if(invite.project_id){const {data:jr,error:e}=await supabase.from('join_requests').upsert({project_id:invite.project_id,candidate_id:req.userId},{onConflict:'project_id,candidate_id'}).select().single();if(e)throw e;project={joinRequest:jr};}else{const {data:p,error:e}=await supabase.from('projects').insert({name:`${invite.idea.slice(0,60)}`,idea:invite.idea,created_by:invite.sender_id}).select().single();if(e)throw e;await supabase.from('project_members').insert([{project_id:p.id,profile_id:invite.sender_id},{project_id:p.id,profile_id:req.userId}]);project=p;}}const status=choice.data==='accept'?'accepted':choice.data;const {error:e}=await supabase.from('invites').update({status,responded_at:new Date().toISOString()}).eq('id',invite.id);if(e)throw e;res.json({status,project});}));
-app.post('/api/projects/:id/invites',auth,asyncRoute(async(req,res)=>{const parsed=z.object({recipientId:z.string().uuid(),idea:z.string().trim().min(10).max(500)}).safeParse(req.body);if(!parsed.success)return fail(res,400,'Add a short project idea.');const {data:m}=await supabase.from('project_members').select('profile_id').eq('project_id',req.params.id).eq('profile_id',req.userId).is('left_at',null).maybeSingle();if(!m)return fail(res,403,'Only current project members can invite someone.');if(await currentProject(parsed.data.recipientId))return fail(res,409,'That person is already working on a project.');const {data,error}=await supabase.from('invites').insert({sender_id:req.userId,recipient_id:parsed.data.recipientId,project_id:req.params.id,idea:parsed.data.idea,source:'team'}).select().single();if(error)throw error;res.status(201).json(data);}));
-app.get('/api/projects/current',auth,asyncRoute(async(req,res)=>{const p=await currentProject(req.userId);if(!p)return res.json(null);const {data:members,error}=await supabase.from('project_members').select('profile_id,profiles(id,username,rating,completed_projects)').eq('project_id',p.id).is('left_at',null);if(error)throw error;res.json({...p,members:members||[]});}));
-app.get('/api/projects/:id/join-requests',auth,asyncRoute(async(req,res)=>{const {data:m}=await supabase.from('project_members').select('profile_id').eq('project_id',req.params.id).eq('profile_id',req.userId).is('left_at',null).maybeSingle();if(!m)return fail(res,403,'Project members only.');const {data,error}=await supabase.from('join_requests').select('*,candidate:profiles!join_requests_candidate_id_fkey(id,username,rating,completed_projects),votes:join_votes(voter_id,approve)').eq('project_id',req.params.id).eq('status','voting');if(error)throw error;res.json(data||[]);}));
-app.post('/api/projects/:id/join-requests/:requestId/vote',auth,asyncRoute(async(req,res)=>{const parsed=z.object({approve:z.boolean()}).safeParse(req.body);if(!parsed.success)return fail(res,400,'Choose approve or pass.');const {data:m}=await supabase.from('project_members').select('profile_id').eq('project_id',req.params.id).eq('profile_id',req.userId).is('left_at',null).maybeSingle();if(!m)return fail(res,403,'Only current project members can vote.');const {data:request}=await supabase.from('join_requests').select('id,project_id,status').eq('id',req.params.requestId).eq('project_id',req.params.id).maybeSingle();if(!request||request.status!=='voting')return fail(res,404,'Join request not found.');const {error}=await supabase.from('join_votes').upsert({request_id:request.id,voter_id:req.userId,approve:parsed.data.approve},{onConflict:'request_id,voter_id'});if(error)throw error;res.json({ok:true});}));
-app.post('/api/projects/:id/resolve-join-vote',auth,asyncRoute(async(req,res)=>{const {data:members,error:me}=await supabase.from('project_members').select('profile_id').eq('project_id',req.params.id).is('left_at',null);if(me)throw me;if(!members?.some(m=>m.profile_id===req.userId))return fail(res,403,'Only current project members can resolve votes.');const {data:requests,error}=await supabase.from('join_requests').select('id,candidate_id, candidate:profiles(id,username,rating,completed_projects),votes:join_votes(voter_id,approve)').eq('project_id',req.params.id).eq('status','voting');if(error)throw error;if(!requests?.length)return fail(res,404,'No candidates are waiting.');const memberIds=members.map(m=>m.profile_id);if(requests.some(r=>memberIds.some(id=>!r.votes.some(v=>v.voter_id===id))))return fail(res,409,'Every current member needs to vote on each waiting candidate.');const ranked=requests.map(r=>({...r,yes:r.votes.filter(v=>v.approve).length,c:r.candidate}));ranked.sort((a,b)=>b.yes-a.yes||tieBreak(a.c,b.c));const winner=ranked[0];if(winner.yes<=members.length/2)return fail(res,409,'No candidate has majority approval yet.');await supabase.from('join_requests').update({status:'selected'}).eq('id',winner.id);for(const r of ranked.slice(1))await supabase.from('join_requests').update({status:'not_selected'}).eq('id',r.id);await supabase.from('project_members').upsert({project_id:req.params.id,profile_id:winner.candidate_id},{onConflict:'project_id,profile_id'});res.json({selected:winner.c});}));
-function tieBreak(a,b){const an=(a.completed_projects||0)<3,bn=(b.completed_projects||0)<3;if(an!==bn)return an?-1:1;if(an&&bn)return (a.completed_projects||0)-(b.completed_projects||0)||Math.random()-.5;return Number(b.rating)-Number(a.rating)||(b.completed_projects||0)-(a.completed_projects||0)||Math.random()-.5;}
-app.post('/api/projects/:id/leave',auth,asyncRoute(async(req,res)=>{const {data:member,error}=await supabase.from('project_members').select('profile_id,left_at').eq('project_id',req.params.id).eq('profile_id',req.userId).maybeSingle();if(error)throw error;if(!member||member.left_at)return fail(res,404,'Active project membership not found.');const {error:e}=await supabase.from('project_members').update({left_at:new Date().toISOString()}).eq('project_id',req.params.id).eq('profile_id',req.userId);if(e)throw e;const {data:remaining}=await supabase.from('project_members').select('profile_id').eq('project_id',req.params.id).is('left_at',null);let status='active';if(!remaining?.length){status='dissolved';await supabase.from('projects').update({status,completed_at:new Date().toISOString()}).eq('id',req.params.id);}await refreshRating(req.userId);res.json({status,ratingsOpen:true});}));
-app.post('/api/projects/:id/finish',auth,asyncRoute(async(req,res)=>{const mode=z.enum(['completed','dissolved']).safeParse(req.body.status||'dissolved');if(!mode.success)return fail(res,400,'Choose completed or dissolved.');const {data:m,error:me}=await supabase.from('project_members').select('profile_id').eq('project_id',req.params.id).eq('profile_id',req.userId).is('left_at',null).maybeSingle();if(me)throw me;if(!m)return fail(res,403,'Only project members can finish this project.');const {error}=await supabase.from('projects').update({status:mode.data,completed_at:new Date().toISOString()}).eq('id',req.params.id).eq('status','active');if(error)throw error;const {data:members}=await supabase.from('project_members').select('profile_id').eq('project_id',req.params.id);for(const member of members||[])await refreshRating(member.profile_id);res.json({status:mode.data,ratingsOpen:true});}));
-app.post('/api/projects/:id/continue',auth,asyncRoute(async(req,res)=>{const {data:old,error}=await supabase.from('projects').select('*,project_members(profile_id)').eq('id',req.params.id).in('status',['completed','dissolved']).maybeSingle();if(error)throw error;if(!old||!old.project_members.some(x=>x.profile_id===req.userId))return fail(res,403,'Only a member of a completed project can continue the group.');const {data:next,error:e}=await supabase.from('projects').insert({name:req.body.name||'Next project',idea:req.body.idea||'',created_by:req.userId}).select().single();if(e)throw e;await supabase.from('project_members').insert(old.project_members.map(x=>({project_id:next.id,profile_id:x.profile_id})));res.status(201).json(next);}));
-app.post('/api/projects/:id/ratings',auth,asyncRoute(async(req,res)=>{const parsed=z.object({ratedId:z.string().uuid(),score:z.number().int().min(1).max(5)}).safeParse(req.body);if(!parsed.success)return fail(res,400,'Choose a rating from 1 to 5.');const {data:p}=await supabase.from('projects').select('status').eq('id',req.params.id).maybeSingle();if(!p)return fail(res,404,'Project not found.');const {data:members}=await supabase.from('project_members').select('profile_id,left_at').eq('project_id',req.params.id);const rater=members?.find(m=>m.profile_id===req.userId);if(!rater||(!['completed','dissolved'].includes(p.status)&&rater.left_at===null)||!members.some(m=>m.profile_id===parsed.data.ratedId))return fail(res,403,'Ratings open after a project ends or when you leave it.');const {error}=await supabase.from('project_ratings').upsert({project_id:req.params.id,rater_id:req.userId,rated_id:parsed.data.ratedId,score:parsed.data.score},{onConflict:'project_id,rater_id,rated_id'});if(error)throw error;await refreshRating(parsed.data.ratedId);res.json({ok:true});}));
-app.post('/api/reports',auth,asyncRoute(async(req,res)=>{const parsed=z.object({reportedId:z.string().uuid(),reason:z.string().trim().min(10).max(500)}).safeParse(req.body);if(!parsed.success)return fail(res,400,'Add a short reason for your report.');const {error}=await supabase.from('reports').insert({reporter_id:req.userId,reported_id:parsed.data.reportedId,reason:parsed.data.reason});if(error)throw error;res.status(201).json({ok:true});}));
-app.use((err,_req,res,_next)=>{console.error(err);res.status(500).json({error:'Something went wrong. Please try again.'});});
-const port=Number(process.env.PORT||4000);app.listen(port,()=>console.log(`ProjectCrew API listening on ${port}`));
+const allowedOrigins=new Set(
+  [process.env.WEB_ORIGIN,process.env.CLIENT_URL,'http://localhost:3000']
+    .filter(Boolean)
+    .map(value=>value.trim().replace(/\/+$/,''))
+);
+app.use(cors({
+  origin(origin,callback){
+    if(!origin)return callback(null,true);
+    const normalized=origin.replace(/\/+$/,'');
+    if(allowedOrigins.has(normalized))return callback(null,true);
+    return callback(null,false);
+  }
+}));
+app.use(express.json({limit:'300kb'}));
+
+function looksLikeSupabaseKey(value){
+  const v=(value||'').trim();
+  return /^sb_(publishable|secret)_[A-Za-z0-9._-]{10,}$/.test(v)||/^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(v);
+}
+
+const SUPABASE_URL=(process.env.SUPABASE_URL||'').trim();
+const SUPABASE_SERVICE_ROLE_KEY=(process.env.SUPABASE_SERVICE_ROLE_KEY||'').trim();
+const RAW_PUBLIC_KEY=(process.env.SUPABASE_PUBLISHABLE_KEY||process.env.SUPABASE_ANON_KEY||'').trim();
+const SUPABASE_AUTH_KEY=(looksLikeSupabaseKey(RAW_PUBLIC_KEY)?RAW_PUBLIC_KEY:SUPABASE_SERVICE_ROLE_KEY).trim();
+
+const supabase=SUPABASE_URL&&SUPABASE_SERVICE_ROLE_KEY
+  ? createClient(SUPABASE_URL,SUPABASE_SERVICE_ROLE_KEY,{auth:{autoRefreshToken:false,persistSession:false,detectSessionInUrl:false}})
+  : null;
+
+function createAuthClient(key=SUPABASE_AUTH_KEY){
+  if(!SUPABASE_URL||!key)return null;
+  return createClient(SUPABASE_URL,key,{
+    auth:{autoRefreshToken:false,persistSession:false,detectSessionInUrl:false}
+  });
+}
+
+async function runAuthAction(action){
+  const primary=createAuthClient(SUPABASE_AUTH_KEY);
+  const result=await action(primary);
+  const msg=(result?.error?.message||'').toLowerCase();
+  if(result?.error&&msg.includes('invalid api key')&&SUPABASE_AUTH_KEY!==SUPABASE_SERVICE_ROLE_KEY&&SUPABASE_SERVICE_ROLE_KEY){
+    return action(createAuthClient(SUPABASE_SERVICE_ROLE_KEY));
+  }
+  return result;
+}
+
+// Lightweight in-memory rate limiter for auth endpoints
+const rateBuckets=new Map();
+function rateLimit(keyPrefix,maxRequests,windowMs){
+  return (req,res,next)=>{
+    const ip=String(req.ip||req.socket?.remoteAddress||'unknown');
+    const actor=req.userId?`u:${req.userId}`:`ip:${ip}`;
+    const key=`${keyPrefix}:${actor}`;
+    const now=Date.now();
+    const entry=rateBuckets.get(key);
+    if(!entry||now>entry.resetAt){
+      rateBuckets.set(key,{count:1,resetAt:now+windowMs});
+      if(rateBuckets.size>2000){
+        for(const [bucketKey,bucket] of rateBuckets){
+          if(now>bucket.resetAt)rateBuckets.delete(bucketKey);
+        }
+      }
+      return next();
+    }
+    if(entry.count>=maxRequests){
+      return fail(res,429,'Too many attempts. Please wait a few minutes and try again.');
+    }
+    entry.count+=1;
+    return next();
+  };
+}
+
+const asyncRoute=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
+const fail=(res,status,message,extra={})=>res.status(status).json({error:message,...extra});
+
+const clampStars=(value,fallback)=>{
+  const n=Math.round(Number(value));
+  if(!Number.isFinite(n)||n<1||n>5)return fallback;
+  return n;
+};
+
+const parseLegacyRating=(specs,fallback)=>{
+  if(!Array.isArray(specs))return fallback;
+  const marker=specs.find(item=>typeof item==='string'&&/^rating:[1-5]$/.test(item));
+  return marker?Number(marker.split(':')[1]):fallback;
+};
+
+const isMissingColumnError=err=>{
+  const code=String(err?.code||'');
+  const msg=String(err?.message||'').toLowerCase();
+  return code==='42703'||code==='PGRST204'||msg.includes('does not exist')||msg.includes('could not find the');
+};
+
+const isMissingTableError=err=>{
+  const code=String(err?.code||'');
+  const msg=String(err?.message||'').toLowerCase();
+  return code==='42P01'||code==='PGRST205'||msg.includes('could not find the table')||(msg.includes('relation')&&msg.includes('does not exist'));
+};
+
+// Bounded server-memory fallback for project chat & governance votes if optional Supabase tables aren't created yet
+const memoryProjectMessages=new Map();
+const memoryCloseVotes=new Map();
+const memoryKickProposals=new Map();
+const memoryLeftReasons=new Map();
+const MAX_MEMORY_PROJECTS=200;
+const MAX_MEMORY_MESSAGES_PER_PROJECT=500;
+const MAX_MEMORY_LEFT_REASONS=1000;
+
+function trimMap(map,maxSize){
+  while(map.size>=maxSize){
+    const oldest=map.keys().next().value;
+    if(oldest===undefined)break;
+    map.delete(oldest);
+  }
+}
+
+function recordMemoryLeftReason(projectId,profileId,reason){
+  const key=`${projectId}:${profileId}`;
+  if(!memoryLeftReasons.has(key))trimMap(memoryLeftReasons,MAX_MEMORY_LEFT_REASONS);
+  memoryLeftReasons.set(key,reason);
+}
+
+async function loadProjectMemberRows(projectIds){
+  const ids=Array.isArray(projectIds)?projectIds.filter(Boolean):[projectIds].filter(Boolean);
+  if(!ids.length)return [];
+  let res=await supabase
+    .from('project_members')
+    .select('project_id,profile_id,joined_at,left_at,left_reason')
+    .in('project_id',ids)
+    .order('joined_at',{ascending:true});
+  if(res.error&&isMissingColumnError(res.error)){
+    res=await supabase
+      .from('project_members')
+      .select('project_id,profile_id,joined_at,left_at')
+      .in('project_id',ids)
+      .order('joined_at',{ascending:true});
+  }
+  if(res.error)throw res.error;
+  return (res.data||[]).map(r=>({
+    ...r,
+    left_reason:r.left_reason||(r.left_at?(memoryLeftReasons.get(`${r.project_id}:${r.profile_id}`)||'left'):null)
+  }));
+}
+
+async function markMemberLeft(projectId,profileId,reason='left'){
+  const leftAt=new Date().toISOString();
+  recordMemoryLeftReason(projectId,profileId,reason);
+  let res=await supabase
+    .from('project_members')
+    .update({left_at:leftAt,left_reason:reason})
+    .eq('project_id',projectId)
+    .eq('profile_id',profileId);
+  if(res.error&&isMissingColumnError(res.error)){
+    res=await supabase
+      .from('project_members')
+      .update({left_at:leftAt})
+      .eq('project_id',projectId)
+      .eq('profile_id',profileId);
+  }
+  if(res.error)throw res.error;
+  return leftAt;
+}
+
+// --- Unanimous close votes storage (Supabase primary + memory fallback) ---
+async function getCloseVotesMap(projectId){
+  const {data,error}=await supabase
+    .from('project_close_votes')
+    .select('voter_id,mode')
+    .eq('project_id',projectId);
+  if(error){
+    if(isMissingTableError(error)){
+      const bucket=memoryCloseVotes.get(projectId);
+      return bucket?Object.fromEntries(bucket.entries()):{};
+    }
+    throw error;
+  }
+  return Object.fromEntries((data||[]).map(r=>[r.voter_id,r.mode]));
+}
+
+async function setCloseVote(projectId,voterId,mode){
+  if(mode==='cancel'){
+    const {error}=await supabase
+      .from('project_close_votes')
+      .delete()
+      .eq('project_id',projectId)
+      .eq('voter_id',voterId);
+    if(error&&!isMissingTableError(error))throw error;
+    const bucket=memoryCloseVotes.get(projectId);
+    if(bucket)bucket.delete(voterId);
+    return;
+  }
+  const {error}=await supabase
+    .from('project_close_votes')
+    .upsert({project_id:projectId,voter_id:voterId,mode},{onConflict:'project_id,voter_id'});
+  if(error){
+    if(isMissingTableError(error)){
+      if(!memoryCloseVotes.has(projectId)){
+        trimMap(memoryCloseVotes,MAX_MEMORY_PROJECTS);
+        memoryCloseVotes.set(projectId,new Map());
+      }
+      memoryCloseVotes.get(projectId).set(voterId,mode);
+      return;
+    }
+    throw error;
+  }
+}
+
+async function clearCloseVotes(projectId){
+  memoryCloseVotes.delete(projectId);
+  const {error}=await supabase.from('project_close_votes').delete().eq('project_id',projectId);
+  if(error&&!isMissingTableError(error))throw error;
+}
+
+async function removeMemberCloseVote(projectId,voterId){
+  await setCloseVote(projectId,voterId,'cancel').catch(()=>{});
+}
+
+// --- 3/5 majority kick proposals storage (Supabase primary + memory fallback) ---
+async function listActiveKickProposals(projectId){
+  const {data,error}=await supabase
+    .from('project_kick_proposals')
+    .select('id,project_id,target_id,initiated_by,reason,status,created_at,resolved_at,votes:project_kick_votes(voter_id,approve)')
+    .eq('project_id',projectId)
+    .eq('status','voting')
+    .order('created_at',{ascending:true});
+  if(error){
+    if(isMissingTableError(error)){
+      return (memoryKickProposals.get(projectId)||[])
+        .filter(p=>p.status==='voting')
+        .map(p=>({...p,votesMap:{...(p.votesMap||{})}}));
+    }
+    throw error;
+  }
+  return (data||[]).map(p=>({
+    ...p,
+    votesMap:Object.fromEntries((p.votes||[]).map(v=>[v.voter_id,Boolean(v.approve)]))
+  }));
+}
+
+async function insertKickProposal(projectId,targetId,initiatedBy,reason){
+  const {data,error}=await supabase
+    .from('project_kick_proposals')
+    .insert({project_id:projectId,target_id:targetId,initiated_by:initiatedBy,reason:reason||'',status:'voting'})
+    .select('id,project_id,target_id,initiated_by,reason,status,created_at,resolved_at')
+    .single();
+  if(error){
+    if(isMissingTableError(error)){
+      if(!memoryKickProposals.has(projectId)){
+        trimMap(memoryKickProposals,MAX_MEMORY_PROJECTS);
+        memoryKickProposals.set(projectId,[]);
+      }
+      const entry={
+        id:crypto.randomUUID(),
+        project_id:projectId,
+        target_id:targetId,
+        initiated_by:initiatedBy,
+        reason:reason||'',
+        status:'voting',
+        created_at:new Date().toISOString(),
+        resolved_at:null,
+        votesMap:{[initiatedBy]:true}
+      };
+      memoryKickProposals.get(projectId).push(entry);
+      return {...entry,votesMap:{...entry.votesMap}};
+    }
+    throw error;
+  }
+  const {error:ve}=await supabase
+    .from('project_kick_votes')
+    .upsert({proposal_id:data.id,voter_id:initiatedBy,approve:true},{onConflict:'proposal_id,voter_id'});
+  if(ve&&!isMissingTableError(ve))throw ve;
+  return {...data,votesMap:{[initiatedBy]:true}};
+}
+
+async function saveKickVote(projectId,proposalId,voterId,approve){
+  const {error}=await supabase
+    .from('project_kick_votes')
+    .upsert({proposal_id:proposalId,voter_id:voterId,approve:Boolean(approve)},{onConflict:'proposal_id,voter_id'});
+  if(error){
+    if(isMissingTableError(error)){
+      const list=memoryKickProposals.get(projectId)||[];
+      const target=list.find(p=>p.id===proposalId&&p.status==='voting');
+      if(target)target.votesMap={...(target.votesMap||{}),[voterId]:Boolean(approve)};
+      return;
+    }
+    throw error;
+  }
+}
+
+async function resolveKickProposalStatus(projectId,proposalId,status){
+  const resolvedAt=new Date().toISOString();
+  const list=memoryKickProposals.get(projectId)||[];
+  const local=list.find(p=>p.id===proposalId);
+  if(local){local.status=status;local.resolved_at=resolvedAt;}
+  const {error}=await supabase
+    .from('project_kick_proposals')
+    .update({status,resolved_at:resolvedAt})
+    .eq('id',proposalId)
+    .eq('project_id',projectId);
+  if(error&&!isMissingTableError(error))throw error;
+}
+
+async function cleanupKickVotesForDepartedMember(projectId,profileId){
+  const active=await listActiveKickProposals(projectId).catch(()=>[]);
+  for(const prop of active){
+    if(prop.target_id===profileId){
+      await resolveKickProposalStatus(projectId,prop.id,'cancelled').catch(()=>{});
+      continue;
+    }
+    const localList=memoryKickProposals.get(projectId)||[];
+    const local=localList.find(p=>p.id===prop.id);
+    if(local?.votesMap)delete local.votesMap[profileId];
+    const {error}=await supabase
+      .from('project_kick_votes')
+      .delete()
+      .eq('proposal_id',prop.id)
+      .eq('voter_id',profileId);
+    if(error&&!isMissingTableError(error))throw error;
+  }
+}
+
+async function cancelAllProjectKickProposals(projectId){
+  const active=await listActiveKickProposals(projectId).catch(()=>[]);
+  for(const prop of active){
+    await resolveKickProposalStatus(projectId,prop.id,'cancelled').catch(()=>{});
+  }
+}
+
+async function enrichKickProposals(projectId,activeMemberIds,viewerId=null){
+  const proposals=await listActiveKickProposals(projectId);
+  if(!proposals.length)return [];
+  const profileIds=[...new Set(proposals.flatMap(p=>[p.target_id,p.initiated_by]).filter(Boolean))];
+  const profs=await publicProfiles(profileIds);
+  const byId=new Map(profs.map(p=>[p.id,p]));
+  return proposals.map(p=>{
+    const tally=evaluateKickTally(p.votesMap,activeMemberIds,p.target_id);
+    const rawTarget=byId.get(p.target_id);
+    return {
+      id:p.id,
+      projectId:p.project_id,
+      targetId:p.target_id,
+      targetProfile:rawTarget?redactProfileForViewer(rawTarget,viewerId):{id:p.target_id,username:'Member',rating:null,isNewcomer:true,ratingVisible:false,skills:[]},
+      initiatedBy:p.initiated_by,
+      initiatorName:byId.get(p.initiated_by)?.username||'Member',
+      reason:p.reason||'',
+      status:p.status,
+      createdAt:p.created_at,
+      votes:tally.votes,
+      tally
+    };
+  });
+}
+
+async function finalizeProjectClosure(projectId,mode,reasonNote=''){
+  const completedAt=new Date().toISOString();
+  const {error}=await supabase
+    .from('projects')
+    .update({status:mode,completed_at:completedAt})
+    .eq('id',projectId)
+    .eq('status','active');
+  if(error)throw error;
+  await Promise.all([
+    clearCloseVotes(projectId).catch(()=>{}),
+    cancelAllProjectKickProposals(projectId).catch(()=>{}),
+    supabase.from('join_requests').update({status:'not_selected'}).eq('project_id',projectId).eq('status','voting'),
+    supabase.from('invites').update({status:'expired',responded_at:completedAt}).eq('project_id',projectId).eq('status','pending')
+  ]);
+  const msg=reasonNote||(
+    mode==='completed'
+      ? 'All active members voted to finish the project. Project closed — overlapping teammate ratings are now open.'
+      : 'All active members voted to dissolve the group. Project closed — overlapping teammate ratings are now open.'
+  );
+  await postProjectSystemMessage(projectId,msg);
+  const {data:allMembers}=await supabase.from('project_members').select('profile_id').eq('project_id',projectId);
+  for(const m of allMembers||[]){
+    await refreshRating(m.profile_id).catch(()=>{});
+  }
+  return {status:mode,completedAt};
+}
+
+async function buildProjectHistoryForUser(userId,onlyProjectIds=null){
+  let mq=supabase
+    .from('project_members')
+    .select('project_id')
+    .eq('profile_id',userId);
+  if(Array.isArray(onlyProjectIds)){
+    if(!onlyProjectIds.length)return [];
+    mq=mq.in('project_id',onlyProjectIds);
+  }
+  const {data:myRows,error:mErr}=await mq;
+  if(mErr)throw mErr;
+  const projectIds=[...new Set((myRows||[]).map(r=>r.project_id).filter(Boolean))];
+  if(!projectIds.length)return [];
+
+  const [projRes,allMemberRows,ratingsRes]=await Promise.all([
+    supabase
+      .from('projects')
+      .select('id,name,idea,status,created_by,created_at,completed_at')
+      .in('id',projectIds)
+      .order('created_at',{ascending:false}),
+    loadProjectMemberRows(projectIds),
+    supabase
+      .from('project_ratings')
+      .select('project_id,rated_id,score')
+      .eq('rater_id',userId)
+      .in('project_id',projectIds)
+  ]);
+  if(projRes.error)throw projRes.error;
+  if(ratingsRes.error)throw ratingsRes.error;
+
+  const uniqueProfileIds=[...new Set(allMemberRows.map(r=>r.profile_id).filter(Boolean))];
+  const profiles=await publicProfiles(uniqueProfileIds);
+  const profileById=new Map(profiles.map(p=>[p.id,p]));
+
+  const rowsByProject=new Map();
+  for(const row of allMemberRows){
+    const list=rowsByProject.get(row.project_id)||[];
+    list.push(row);
+    rowsByProject.set(row.project_id,list);
+  }
+  const ratingsByProject=new Map();
+  for(const r of ratingsRes.data||[]){
+    const map=ratingsByProject.get(r.project_id)||{};
+    map[r.rated_id]=r.score;
+    ratingsByProject.set(r.project_id,map);
+  }
+
+  return (projRes.data||[]).map(p=>{
+    const mRows=rowsByProject.get(p.id)||[];
+    const allMembers=mRows.map(r=>{
+      const prof=profileById.get(r.profile_id)||{id:r.profile_id,username:'Member',skills:[],requirements:[],optionalRequirements:[],prohibitedRoles:[],rating:0,completedProjects:0};
+      return {
+        ...prof,
+        joinedAt:r.joined_at,
+        leftAt:r.left_at||null,
+        leftReason:r.left_reason||null
+      };
+    });
+    const activeMembers=allMembers.filter(m=>!m.leftAt);
+    const mine=allMembers.find(m=>m.id===userId)||null;
+    const classified=mine
+      ? classifyRatingTargets(mine,allMembers,p.status,p.completed_at)
+      : {ratable:[],nonOverlapping:[],stillActiveTogether:[]};
+    const myRatings=ratingsByProject.get(p.id)||{};
+    const pendingRatingCount=classified.ratable.filter(t=>!myRatings[t.id]).length;
+    const endedAt=p.completed_at||mine?.leftAt||null;
+    const rawTeamProfile=computeTeamProfile(activeMembers);
+    const redactMember=m=>redactProfileForViewer(m,userId);
+    return {
+      ...p,
+      members:activeMembers.map(redactMember),
+      allMembers:allMembers.map(redactMember),
+      teamProfile:redactTeamProfileForViewer(rawTeamProfile,activeMembers),
+      myMembership:mine?{joinedAt:mine.joinedAt,leftAt:mine.leftAt,leftReason:mine.leftReason}:null,
+      leftMemberIds:allMembers.filter(m=>Boolean(m.leftAt)).map(m=>m.id),
+      ratableMembers:classified.ratable.map(redactMember),
+      nonOverlappingMembers:classified.nonOverlapping.map(redactMember),
+      stillActiveTogether:classified.stillActiveTogether.map(redactMember),
+      myRatings,
+      pendingRatingCount,
+      ratingsComplete:classified.ratable.length>0&&pendingRatingCount===0,
+      endedAt
+    };
+  });
+}
+
+async function reconcileGovernanceAfterDeparture(projectId){
+  const {data:remaining,error:re}=await supabase
+    .from('project_members')
+    .select('profile_id')
+    .eq('project_id',projectId)
+    .is('left_at',null);
+  if(re)throw re;
+  const activeIds=(remaining||[]).map(r=>r.profile_id);
+  if(!activeIds.length){
+    const closed=await finalizeProjectClosure(projectId,'dissolved','All members left. Project dissolved.');
+    return {closed:true,status:closed.status,completedAt:closed.completedAt};
+  }
+  // Cancel open kick proposals if team size dropped below 3 (3/5 impossible)
+  const {possible}=kickVoteThreshold(activeIds.length);
+  const openKicks=await listActiveKickProposals(projectId).catch(()=>[]);
+  for(const prop of openKicks){
+    if(!possible){
+      await resolveKickProposalStatus(projectId,prop.id,'cancelled').catch(()=>{});
+      const [tp]=await publicProfiles([prop.target_id]);
+      await postProjectSystemMessage(
+        projectId,
+        `Removal vote for ${tp?.username||'member'} cancelled because fewer than 3 active members remain.`
+      );
+    }else{
+      const tally=evaluateKickTally(prop.votesMap,activeIds,prop.target_id);
+      if(tally.outcome==='rejected'){
+        await resolveKickProposalStatus(projectId,prop.id,'rejected').catch(()=>{});
+      }
+    }
+  }
+  // Re-evaluate unanimous finish vote with the updated active roster
+  const closeVotesMap=await getCloseVotesMap(projectId).catch(()=>({}));
+  const closeEval=evaluateCloseVotes(closeVotesMap,activeIds);
+  if(closeEval.closedMode){
+    const closed=await finalizeProjectClosure(
+      projectId,
+      closeEval.closedMode,
+      closeEval.closedMode==='completed'
+        ? 'All remaining active members had voted to finish. Project is now completed!'
+        : 'All remaining active members had voted to dissolve. Project is now dissolved!'
+    );
+    return {closed:true,status:closed.status,completedAt:closed.completedAt};
+  }
+  return {closed:false,status:'active',activeIds};
+}
+
+function pushMemoryProjectMessage(projectId,entry){
+  if(!memoryProjectMessages.has(projectId)){
+    if(memoryProjectMessages.size>=MAX_MEMORY_PROJECTS){
+      const oldestKey=memoryProjectMessages.keys().next().value;
+      if(oldestKey)memoryProjectMessages.delete(oldestKey);
+    }
+    memoryProjectMessages.set(projectId,[]);
+  }
+  const bucket=memoryProjectMessages.get(projectId);
+  bucket.push(entry);
+  if(bucket.length>MAX_MEMORY_MESSAGES_PER_PROJECT){
+    bucket.splice(0,bucket.length-MAX_MEMORY_MESSAGES_PER_PROJECT);
+  }
+  return entry;
+}
+
+async function postProjectSystemMessage(projectId,body){
+  const text=String(body||'').trim().slice(0,500);
+  if(!projectId||!text||!supabase)return;
+  try{
+    const {error}=await supabase
+      .from('project_messages')
+      .insert({project_id:projectId,sender_id:null,body:text,kind:'system'});
+    if(error){
+      if(isMissingTableError(error)){
+        pushMemoryProjectMessage(projectId,{
+          id:crypto.randomUUID(),
+          project_id:projectId,
+          sender_id:null,
+          senderName:'ProjectCrew',
+          body:text,
+          kind:'system',
+          created_at:new Date().toISOString()
+        });
+      }
+    }
+  }catch{}
+}
+
+async function formatProjectMessages(rows){
+  const list=Array.isArray(rows)?rows:[];
+  const senderIds=[...new Set(list.map(r=>r.sender_id).filter(Boolean))];
+  let nameById=new Map();
+  if(senderIds.length){
+    const {data:profs}=await supabase
+      .from('profiles')
+      .select('id,username')
+      .in('id',senderIds);
+    nameById=new Map((profs||[]).map(p=>[p.id,p.username]));
+  }
+  return list.map(r=>({
+    id:r.id,
+    projectId:r.project_id,
+    senderId:r.sender_id||null,
+    senderName:r.kind==='system'?'ProjectCrew':(r.senderName||nameById.get(r.sender_id)||'Member'),
+    body:r.body,
+    kind:r.kind==='system'?'system':'message',
+    createdAt:r.created_at
+  }));
+}
+
+async function requireActiveProjectMember(projectId,userId,{requireActiveProject=false}={}){
+  const {data:proj,error:pe}=await supabase
+    .from('projects')
+    .select('id,name,status')
+    .eq('id',projectId)
+    .maybeSingle();
+  if(pe)throw pe;
+  if(!proj)return {error:404,message:'Project not found.'};
+  if(requireActiveProject&&proj.status!=='active'){
+    return {error:409,message:'This project is no longer active.'};
+  }
+  const {data:membership,error:me}=await supabase
+    .from('project_members')
+    .select('profile_id')
+    .eq('project_id',projectId)
+    .eq('profile_id',userId)
+    .is('left_at',null)
+    .maybeSingle();
+  if(me)throw me;
+  if(!membership)return {error:403,message:'Only current project members can access this.'};
+  return {project:proj};
+}
+
+async function evaluateJoinRequestVote(projectId,requestId){
+  const {data:members,error:me}=await supabase
+    .from('project_members')
+    .select('profile_id')
+    .eq('project_id',projectId)
+    .is('left_at',null);
+  if(me)throw me;
+  const memberIds=(members||[]).map(m=>m.profile_id);
+  const memberSet=new Set(memberIds);
+  const total=memberIds.length;
+  const needed=Math.floor(total/2)+1;
+
+  const {data:request,error:re}=await supabase
+    .from('join_requests')
+    .select('id,project_id,candidate_id,status,votes:join_votes(voter_id,approve)')
+    .eq('id',requestId)
+    .eq('project_id',projectId)
+    .maybeSingle();
+  if(re)throw re;
+  if(!request||request.status!=='voting'){
+    return {outcome:'closed',tally:{yes:0,no:0,voted:0,total,needed},votes:{}};
+  }
+
+  const activeVotes=(request.votes||[]).filter(v=>memberSet.has(v.voter_id));
+  const yes=activeVotes.filter(v=>v.approve).length;
+  const no=activeVotes.filter(v=>!v.approve).length;
+  const voted=activeVotes.length;
+  const votesMap=Object.fromEntries(activeVotes.map(v=>[v.voter_id,v.approve]));
+  const tally={yes,no,voted,total,needed};
+
+  const [candidateProfile]=await publicProfiles([request.candidate_id]);
+  const candidateName=candidateProfile?.username||'Candidate';
+
+  if(total>0&&yes>=needed){
+    // Verify candidate did not join another active project while waiting
+    const busy=await currentProject(request.candidate_id);
+    if(busy&&busy.id!==projectId){
+      await supabase.from('join_requests').update({status:'not_selected'}).eq('id',request.id);
+      await postProjectSystemMessage(projectId,`${candidateName} joined another project before the vote completed.`);
+      return {outcome:'unavailable',candidate:candidateProfile||null,tally,votes:votesMap};
+    }
+    await supabase.from('join_requests').update({status:'selected'}).eq('id',request.id);
+    const rejoinedAt=new Date().toISOString();
+    let upRes=await supabase
+      .from('project_members')
+      .upsert({project_id:projectId,profile_id:request.candidate_id,joined_at:rejoinedAt,left_at:null,left_reason:null},{onConflict:'project_id,profile_id'});
+    if(upRes.error&&isMissingColumnError(upRes.error)){
+      upRes=await supabase
+        .from('project_members')
+        .upsert({project_id:projectId,profile_id:request.candidate_id,joined_at:rejoinedAt,left_at:null},{onConflict:'project_id,profile_id'});
+    }
+    if(upRes.error)throw upRes.error;
+    memoryLeftReasons.delete(`${projectId}:${request.candidate_id}`);
+    // Clear any other pending join requests from this candidate across other teams
+    await supabase
+      .from('join_requests')
+      .update({status:'not_selected'})
+      .eq('candidate_id',request.candidate_id)
+      .eq('status','voting')
+      .neq('id',request.id);
+    const updatedTeam=await syncTeamSnapshot(projectId).catch(()=>null);
+    await postProjectSystemMessage(
+      projectId,
+      `${candidateName} joined the team by majority vote (${yes}/${total} yes). Team roles updated.`
+    );
+    return {
+      outcome:'approved',
+      selected:candidateProfile||{id:request.candidate_id,username:candidateName},
+      team:updatedTeam,
+      tally,
+      votes:votesMap
+    };
+  }
+
+  if(total>0&&voted>=total&&yes<needed){
+    await supabase.from('join_requests').update({status:'not_selected'}).eq('id',request.id);
+    await postProjectSystemMessage(
+      projectId,
+      `Vote closed for ${candidateName} (${yes}/${total} yes — majority not reached).`
+    );
+    return {
+      outcome:'rejected',
+      candidate:candidateProfile||{id:request.candidate_id,username:candidateName},
+      tally,
+      votes:votesMap
+    };
+  }
+
+  return {
+    outcome:'pending',
+    candidate:candidateProfile||{id:request.candidate_id,username:candidateName},
+    tally,
+    votes:votesMap
+  };
+}
+
+const usernameSchema=z.string().trim().min(3).max(24).regex(/^[\p{L}\p{N}_.-]+$/u);
+const emailSchema=z.string().trim().toLowerCase().email().max(254);
+const passwordSchema=z.string().min(10).max(128);
+const safeRoleText=z.string().trim().min(2).max(60).refine(v=>!v.includes('::'),'Invalid role name.');
+const skillItemSchema=z.object({
+  role:safeRoleText,
+  selfRating:z.coerce.number().int().min(1).max(5).default(3)
+});
+const requirementItemSchema=z.object({
+  role:safeRoleText,
+  minRating:z.coerce.number().int().min(1).max(5).default(1)
+});
+const prohibitedRoleSchema=safeRoleText;
+const profileSchema=z.object({
+  about:z.string().max(500).default(''),
+  skills:z.array(skillItemSchema).max(30),
+  requirements:z.array(requirementItemSchema).max(30).default([]),
+  optionalRequirements:z.array(requirementItemSchema).max(30).default([]),
+  prohibitedRoles:z.array(prohibitedRoleSchema).max(30).default([])
+});
+
+function dedupeRoles(items){
+  const seen=new Map();
+  for(const item of items){
+    seen.set(item.role.toLowerCase(),item);
+  }
+  return [...seen.values()];
+}
+
+// Enforce mutual exclusion across prohibited, required, and optional roles
+function normalizeLookingFor(requirements=[],optionalRequirements=[],prohibitedRoles=[]){
+  const prohibitedMap=new Map();
+  for(const raw of prohibitedRoles){
+    const role=String(raw||'').trim();
+    if(role)prohibitedMap.set(role.toLowerCase(),role);
+  }
+  const requiredMap=new Map();
+  for(const item of requirements){
+    const key=item.role.toLowerCase();
+    if(!prohibitedMap.has(key)){
+      requiredMap.set(key,{role:item.role,minRating:clampStars(item.minRating,1)});
+    }
+  }
+  const optionalMap=new Map();
+  for(const item of optionalRequirements){
+    const key=item.role.toLowerCase();
+    if(!prohibitedMap.has(key)&&!requiredMap.has(key)){
+      optionalMap.set(key,{role:item.role,minRating:clampStars(item.minRating,1)});
+    }
+  }
+  return {
+    requirements:[...requiredMap.values()],
+    optionalRequirements:[...optionalMap.values()],
+    prohibitedRoles:[...prohibitedMap.values()]
+  };
+}
+
+function decodePrefixedRole(rawRole,rawRating){
+  const text=String(rawRole||'');
+  if(text.startsWith('prohibited::')){
+    return {role:text.slice('prohibited::'.length),kind:'prohibited',minRating:null};
+  }
+  if(text.startsWith('optional::')){
+    return {role:text.slice('optional::'.length),kind:'optional',minRating:clampStars(rawRating,1)};
+  }
+  return {role:text,kind:'required',minRating:clampStars(rawRating,1)};
+}
+
+function parseLegacyKind(specs){
+  if(!Array.isArray(specs))return 'required';
+  const marker=specs.find(item=>typeof item==='string'&&/^kind:(required|optional|prohibited)$/.test(item));
+  return marker?marker.split(':')[1]:'required';
+}
+
+// Automatically supports (1) new schema with kind/min_rating, (2) min_rating-only schema, and (3) legacy specializations text[]
+async function fetchSkillsForIds(ids){
+  if(!ids.length)return [];
+  const res=await supabase.from('skills').select('profile_id,role,self_rating').in('profile_id',ids);
+  if(!res.error){
+    return (res.data||[]).map(row=>({
+      profile_id:row.profile_id,
+      role:row.role,
+      selfRating:clampStars(row.self_rating,3)
+    }));
+  }
+  if(!isMissingColumnError(res.error))throw res.error;
+  const fallback=await supabase.from('skills').select('profile_id,role,specializations').in('profile_id',ids);
+  if(fallback.error)throw fallback.error;
+  return (fallback.data||[]).map(row=>({
+    profile_id:row.profile_id,
+    role:row.role,
+    selfRating:parseLegacyRating(row.specializations,3)
+  }));
+}
+
+async function fetchRequirementsForIds(ids){
+  if(!ids.length)return [];
+  const res=await supabase.from('requirements').select('profile_id,role,kind,min_rating').in('profile_id',ids);
+  if(!res.error){
+    return (res.data||[]).map(row=>{
+      const kind=['required','optional','prohibited'].includes(row.kind)?row.kind:'required';
+      return {
+        profile_id:row.profile_id,
+        role:row.role,
+        kind,
+        minRating:kind==='prohibited'?null:clampStars(row.min_rating,1)
+      };
+    });
+  }
+  if(!isMissingColumnError(res.error))throw res.error;
+
+  const mid=await supabase.from('requirements').select('profile_id,role,min_rating').in('profile_id',ids);
+  if(!mid.error){
+    return (mid.data||[]).map(row=>{
+      const decoded=decodePrefixedRole(row.role,row.min_rating);
+      return {profile_id:row.profile_id,...decoded};
+    });
+  }
+  if(!isMissingColumnError(mid.error))throw mid.error;
+
+  const legacy=await supabase.from('requirements').select('profile_id,role,specializations').in('profile_id',ids);
+  if(legacy.error)throw legacy.error;
+  return (legacy.data||[]).map(row=>{
+    const kind=parseLegacyKind(row.specializations);
+    return {
+      profile_id:row.profile_id,
+      role:row.role,
+      kind,
+      minRating:kind==='prohibited'?null:parseLegacyRating(row.specializations,1)
+    };
+  });
+}
+
+function splitRequirements(rows){
+  const requirements=[];
+  const optionalRequirements=[];
+  const prohibitedRoles=[];
+  for(const row of rows||[]){
+    if(row.kind==='prohibited')prohibitedRoles.push(row.role);
+    else if(row.kind==='optional')optionalRequirements.push({role:row.role,minRating:clampStars(row.minRating,1)});
+    else requirements.push({role:row.role,minRating:clampStars(row.minRating,1)});
+  }
+  return {requirements,optionalRequirements,prohibitedRoles};
+}
+
+async function replaceSkills(profileId,skills){
+  const {error:delErr}=await supabase.from('skills').delete().eq('profile_id',profileId);
+  if(delErr)throw delErr;
+  if(!skills.length)return;
+  const {error:insErr}=await supabase.from('skills').insert(
+    skills.map(s=>({profile_id:profileId,role:s.role,self_rating:clampStars(s.selfRating,3)}))
+  );
+  if(!insErr)return;
+  if(!isMissingColumnError(insErr))throw insErr;
+  const {error:fbErr}=await supabase.from('skills').insert(
+    skills.map(s=>({profile_id:profileId,role:s.role,specializations:[`rating:${clampStars(s.selfRating,3)}`]}))
+  );
+  if(fbErr)throw fbErr;
+}
+
+async function replaceRequirements(profileId,requirements,optionalRequirements=[],prohibitedRoles=[]){
+  const {error:delErr}=await supabase.from('requirements').delete().eq('profile_id',profileId);
+  if(delErr)throw delErr;
+  const normalized=normalizeLookingFor(requirements,optionalRequirements,prohibitedRoles);
+  const allRows=[
+    ...normalized.requirements.map(r=>({profile_id:profileId,role:r.role,kind:'required',min_rating:clampStars(r.minRating,1)})),
+    ...normalized.optionalRequirements.map(r=>({profile_id:profileId,role:r.role,kind:'optional',min_rating:clampStars(r.minRating,1)})),
+    ...normalized.prohibitedRoles.map(role=>({profile_id:profileId,role,kind:'prohibited',min_rating:null}))
+  ];
+  if(!allRows.length)return;
+
+  const {error:insErr}=await supabase.from('requirements').insert(allRows);
+  if(!insErr)return;
+  if(!isMissingColumnError(insErr)){
+    // If NOT NULL still exists on min_rating alongside kind column, retry prohibited rows with min_rating: 1
+    if(insErr.code==='23502'){
+      const retryRows=allRows.map(r=>r.kind==='prohibited'?{...r,min_rating:1}:r);
+      const {error:retryErr}=await supabase.from('requirements').insert(retryRows);
+      if(!retryErr)return;
+      throw retryErr;
+    }
+    throw insErr;
+  }
+
+  const midRows=[
+    ...normalized.requirements.map(r=>({profile_id:profileId,role:r.role,min_rating:clampStars(r.minRating,1)})),
+    ...normalized.optionalRequirements.map(r=>({profile_id:profileId,role:`optional::${r.role}`,min_rating:clampStars(r.minRating,1)})),
+    ...normalized.prohibitedRoles.map(role=>({profile_id:profileId,role:`prohibited::${role}`,min_rating:1}))
+  ];
+  const {error:midErr}=await supabase.from('requirements').insert(midRows);
+  if(!midErr)return;
+  if(!isMissingColumnError(midErr))throw midErr;
+
+  const legacyRows=[
+    ...normalized.requirements.map(r=>({profile_id:profileId,role:r.role,specializations:['kind:required',`rating:${clampStars(r.minRating,1)}`]})),
+    ...normalized.optionalRequirements.map(r=>({profile_id:profileId,role:r.role,specializations:['kind:optional',`rating:${clampStars(r.minRating,1)}`]})),
+    ...normalized.prohibitedRoles.map(role=>({profile_id:profileId,role,specializations:['kind:prohibited']}))
+  ];
+  const {error:fbErr}=await supabase.from('requirements').insert(legacyRows);
+  if(fbErr)throw fbErr;
+}
+
+function computeSkillAverage(skills){
+  if(!Array.isArray(skills)||!skills.length)return null;
+  const total=skills.reduce((sum,s)=>sum+clampStars(s.selfRating,3),0);
+  return Number((total/skills.length).toFixed(2));
+}
+
+async function fetchRatedProjectStats(ids){
+  const map=new Map();
+  if(!Array.isArray(ids)||!ids.length)return map;
+  const unique=[...new Set(ids.filter(Boolean))];
+  if(!unique.length)return map;
+  const {data,error}=await supabase
+    .from('project_ratings')
+    .select('rated_id,project_id,score')
+    .in('rated_id',unique);
+  if(error){
+    if(isMissingTableError(error))return map;
+    throw error;
+  }
+  const byUser=new Map();
+  for(const row of data||[]){
+    const score=Number(row.score);
+    if(!Number.isFinite(score)||score<1||score>5)continue;
+    let projMap=byUser.get(row.rated_id);
+    if(!projMap){projMap=new Map();byUser.set(row.rated_id,projMap);}
+    const list=projMap.get(row.project_id)||[];
+    list.push(score);
+    projMap.set(row.project_id,list);
+  }
+  for(const [uid,projMap] of byUser.entries()){
+    const projectAvgs=[...projMap.values()].map(scores=>scores.reduce((a,b)=>a+b,0)/scores.length);
+    const peerAvg=projectAvgs.length
+      ? Number((projectAvgs.reduce((a,b)=>a+b,0)/projectAvgs.length).toFixed(2))
+      : null;
+    map.set(uid,{ratedProjectsCount:projMap.size,peerAvg});
+  }
+  return map;
+}
+
+function redactTeamForViewer(team,viewerId=null){
+  if(!team)return null;
+  const rawMembers=Array.isArray(team.members)?team.members:[];
+  const rawTp=team.teamProfile||computeTeamProfile(rawMembers);
+  return {
+    ...team,
+    members:rawMembers.map(m=>redactProfileForViewer(m,viewerId)),
+    teamProfile:redactTeamProfileForViewer(rawTp,rawMembers)
+  };
+}
+
+function summarizeTeamFit(candidate,teamProfile){
+  if(!candidate||!teamProfile)return null;
+  const match=evaluateTeamMatch(candidate,teamProfile);
+  const hasConflict=
+    match.reason==='team_prohibits_user_role'||
+    match.reason==='user_prohibits_team_required'||
+    match.reason==='user_prohibits_team_offered';
+  const matchedRoles=[
+    ...(match.matchedTeamRequired||[]),
+    ...(match.matchedTeamOptional||[])
+  ].map(x=>x.role);
+  return {
+    eligible:Boolean(match.eligible),
+    reason:match.reason,
+    fillsRequired:Boolean(match.fillsRequired),
+    matchedRoles,
+    hasConflict,
+    conflicts:Array.isArray(match.conflicts)?match.conflicts:[]
+  };
+}
+
+function safeProfile(row,skills=[],requirements=[],optionalRequirements=[],prohibitedRoles=[],ratedStats=null){
+  const completedProjects=row.completed_projects||0;
+  const ratedProjectsCount=Number(ratedStats?.ratedProjectsCount||0);
+  const ratingVisible=ratedProjectsCount>=MIN_RATED_PROJECTS_FOR_PUBLIC_RATING;
+  const isNewcomer=!ratingVisible;
+  const skillAvg=computeSkillAverage(skills);
+  const stored=Number(row.rating);
+  const peerAvg=ratedStats?.peerAvg!==null&&ratedStats?.peerAvg!==undefined?Number(ratedStats.peerAvg):null;
+  // Server internally treats self-assessed average as the actual rating until rated on 3 distinct projects
+  const rating=ratingVisible
+    ? (peerAvg!==null&&peerAvg>0?peerAvg:(Number.isFinite(stored)&&stored>0?stored:(skillAvg??0)))
+    : (skillAvg!==null?skillAvg:(Number.isFinite(stored)&&stored>0?stored:0));
+  return {
+    id:row.id,
+    username:row.username,
+    about:row.about||'',
+    rating,
+    selfAssessedRating:skillAvg,
+    ratingSource:ratingVisible?'teammates':'self',
+    ratingVisible,
+    isNewcomer,
+    ratedProjectsCount,
+    completedProjects,
+    profileComplete:row.profile_complete,
+    skills,
+    requirements,
+    optionalRequirements,
+    prohibitedRoles
+  };
+}
+
+function ownProfile(profile,authUser){
+  return {
+    ...profile,
+    email:authUser?.email||''
+  };
+}
+
+function sanitizeFallbackUsername(authUser){
+  const raw=String(authUser?.user_metadata?.username||'').trim();
+  if(usernameSchema.safeParse(raw).success)return raw;
+  const emailPrefix=String(authUser?.email||'member').split('@')[0].replace(/[^\p{L}\p{N}_.-]/gu,'').slice(0,16)||'member';
+  const suffix=String(authUser?.id||'').replace(/-/g,'').slice(0,5)||'12345';
+  const candidate=`${emailPrefix}_${suffix}`.slice(0,24);
+  return candidate.length>=3?candidate:`user_${suffix}`;
+}
+
+async function getProfile(id){
+  const [{data:p,error:e},skills,reqRows,ratedMap]=await Promise.all([
+    supabase.from('profiles').select('id,username,about,rating,completed_projects,profile_complete').eq('id',id).maybeSingle(),
+    fetchSkillsForIds([id]),
+    fetchRequirementsForIds([id]),
+    fetchRatedProjectStats([id])
+  ]);
+  if(e)throw e;
+  if(!p)return null;
+  const {requirements,optionalRequirements,prohibitedRoles}=splitRequirements(reqRows);
+  return safeProfile(
+    p,
+    skills.map(({role,selfRating})=>({role,selfRating})),
+    requirements,
+    optionalRequirements,
+    prohibitedRoles,
+    ratedMap.get(id)||null
+  );
+}
+
+async function ensureProfileForAuthUser(authUser){
+  const existing=await getProfile(authUser.id);
+  if(existing)return existing;
+  let candidate=sanitizeFallbackUsername(authUser);
+  for(let attempt=0;attempt<4;attempt++){
+    const {data,error}=await supabase
+      .from('profiles')
+      .insert({id:authUser.id,username:candidate,password_hash:'supabase-auth'})
+      .select('id,username,about,rating,completed_projects,profile_complete')
+      .single();
+    if(!error&&data)return safeProfile(data);
+    if(error?.code==='23505'){
+      const found=await getProfile(authUser.id);
+      if(found)return found;
+      const suffix=String(Math.floor(1000+Math.random()*9000));
+      candidate=`${candidate.slice(0,19)}_${suffix}`;
+      continue;
+    }
+    throw error;
+  }
+  throw new Error('Could not initialize user profile.');
+}
+
+async function currentProject(profileId){
+  const {data,error}=await supabase
+    .from('project_members')
+    .select('project_id,projects!inner(id,name,idea,status,created_at)')
+    .eq('profile_id',profileId)
+    .is('left_at',null)
+    .eq('projects.status','active')
+    .maybeSingle();
+  if(error)throw error;
+  return data?.projects||null;
+}
+
+function extractBearer(req){
+  const value=req.headers.authorization||'';
+  return value.startsWith('Bearer ')?value.slice(7).trim():'';
+}
+
+async function auth(req,res,next){
+  try{
+    const token=extractBearer(req);
+    if(!token)return fail(res,401,'Please sign in again.');
+    const {data,error}=await supabase.auth.getUser(token);
+    if(error||!data?.user){
+      return fail(res,401,'Your session expired or is invalid. Please sign in again.');
+    }
+    req.userId=data.user.id;
+    req.authUser=data.user;
+    req.accessToken=token;
+    next();
+  }catch{
+    return fail(res,401,'Please sign in again.');
+  }
+}
+
+async function publicProfiles(ids){
+  if(!ids.length)return [];
+  const [p,skills,reqRows,ratedMap]=await Promise.all([
+    supabase.from('profiles').select('id,username,about,rating,completed_projects,profile_complete').in('id',ids),
+    fetchSkillsForIds(ids),
+    fetchRequirementsForIds(ids),
+    fetchRatedProjectStats(ids)
+  ]);
+  if(p.error)throw p.error;
+  return (p.data||[]).map(row=>{
+    const {requirements,optionalRequirements,prohibitedRoles}=splitRequirements(reqRows.filter(x=>x.profile_id===row.id));
+    return safeProfile(
+      row,
+      skills.filter(x=>x.profile_id===row.id).map(({role,selfRating})=>({role,selfRating})),
+      requirements,
+      optionalRequirements,
+      prohibitedRoles,
+      ratedMap.get(row.id)||null
+    );
+  });
+}
+
+async function availableProfiles(exceptId){
+  const {data:active,error}=await supabase
+    .from('project_members')
+    .select('profile_id,projects!inner(status)')
+    .is('left_at',null)
+    .eq('projects.status','active');
+  if(error)throw error;
+  const busy=new Set((active||[]).map(x=>x.profile_id));
+  const {data,error:e}=await supabase.from('profiles').select('id').eq('profile_complete',true);
+  if(e)throw e;
+  return publicProfiles((data||[]).map(x=>x.id).filter(id=>id!==exceptId&&!busy.has(id)));
+}
+
+function roleMatches(need,skills){
+  const found=skills.find(s=>s.role.toLowerCase()===need.role.toLowerCase());
+  return Boolean(found&&clampStars(found.selfRating,3)>=clampStars(need.minRating,1));
+}
+
+// Prohibited regardless of skill level (1-5 stars)
+function hasProhibitedRole(prohibitedRoles,skills){
+  if(!prohibitedRoles?.length||!skills?.length)return false;
+  const blocked=new Set(prohibitedRoles.map(r=>String(r||'').trim().toLowerCase()).filter(Boolean));
+  return skills.some(s=>blocked.has(String(s.role||'').trim().toLowerCase()));
+}
+
+function hasExactNeeds(needs,skills){
+  return needs.length>0&&needs.every(need=>roleMatches(need,skills));
+}
+
+function matchCount(needs,skills){
+  return needs.filter(need=>roleMatches(need,skills)).length;
+}
+
+async function loadActiveTeams(projectIds=null){
+  let q=supabase
+    .from('projects')
+    .select('id,name,idea,status,created_by,created_at')
+    .eq('status','active')
+    .order('created_at',{ascending:false});
+  if(Array.isArray(projectIds)){
+    if(!projectIds.length)return [];
+    q=q.in('id',projectIds);
+  }
+  const {data:projectRows,error:pErr}=await q;
+  if(pErr)throw pErr;
+  if(!projectRows?.length)return [];
+  const ids=projectRows.map(p=>p.id);
+  const {data:memberRows,error:mErr}=await supabase
+    .from('project_members')
+    .select('project_id,profile_id,joined_at')
+    .in('project_id',ids)
+    .is('left_at',null)
+    .order('joined_at',{ascending:true});
+  if(mErr)throw mErr;
+  const uniqueMemberIds=[...new Set((memberRows||[]).map(m=>m.profile_id).filter(Boolean))];
+  const profiles=await publicProfiles(uniqueMemberIds);
+  const profileById=new Map(profiles.map(p=>[p.id,p]));
+  const membersByProject=new Map();
+  for(const row of memberRows||[]){
+    const prof=profileById.get(row.profile_id);
+    if(!prof)continue;
+    const list=membersByProject.get(row.project_id)||[];
+    list.push({...prof,joinedAt:row.joined_at,leftAt:null});
+    membersByProject.set(row.project_id,list);
+  }
+  return projectRows
+    .map(row=>{
+      const members=membersByProject.get(row.id)||[];
+      return {
+        ...row,
+        members,
+        teamProfile:computeTeamProfile(members)
+      };
+    })
+    .filter(team=>team.members.length>0);
+}
+
+async function syncTeamSnapshot(projectId){
+  if(!projectId)return null;
+  const [team]=await loadActiveTeams([projectId]);
+  if(!team)return null;
+  const tp=team.teamProfile;
+  const {error}=await supabase
+    .from('projects')
+    .update({
+      offered_roles:tp.offeredRoles.map(({role,maxRating,avgRating,count})=>({role,maxRating,avgRating,count})),
+      required_roles:tp.requiredRoles.map(({role,minRating,count})=>({role,minRating,count})),
+      optional_roles:tp.optionalRoles.map(({role,minRating,count})=>({role,minRating,count})),
+      prohibited_roles:tp.prohibitedRoles
+    })
+    .eq('id',projectId);
+  if(error&&!isMissingColumnError(error)){
+    // Log-free non-fatal safeguard: live member aggregation always stays authoritative
+    console.warn('Could not persist optional team snapshot:',error.code||error.message);
+  }
+  return team;
+}
+
+async function refreshRating(id){
+  const [{data:projects},skills,ratedMap]=await Promise.all([
+    supabase
+      .from('project_members')
+      .select('project_id,left_at,projects!inner(status)')
+      .eq('profile_id',id),
+    fetchSkillsForIds([id]),
+    fetchRatedProjectStats([id])
+  ]);
+  const completed=[...(projects||[])].filter(x=>['completed','dissolved'].includes(x.projects.status)||x.left_at!==null).map(x=>x.project_id);
+  const skillAvg=computeSkillAverage(skills);
+  const stats=ratedMap.get(id);
+  let rating=skillAvg??0;
+  if(stats&&stats.ratedProjectsCount>=MIN_RATED_PROJECTS_FOR_PUBLIC_RATING&&stats.peerAvg!==null){
+    rating=stats.peerAvg;
+  }
+  await supabase.from('profiles').update({completed_projects:completed.length,rating:Number(rating.toFixed(2))}).eq('id',id);
+}
+
+app.get('/api/health',(_req,res)=>res.json({ok:true,configured:Boolean(supabase)}));
+
+app.use('/api',(req,res,next)=>{
+  if(!supabase)return fail(res,503,'Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in environment variables to use accounts and saved data.');
+  next();
+});
+
+// Direct account creation (email verification skipped for now; confirmed via server admin API)
+app.post('/api/auth/register',rateLimit('register',15,15*60*1000),asyncRoute(async(req,res)=>{
+  const input=z.object({
+    username:usernameSchema,
+    email:emailSchema,
+    password:passwordSchema
+  }).safeParse(req.body);
+  if(!input.success){
+    return fail(res,400,'Enter a valid email, a 3–24 character username (letters, numbers, _ . -), and a password of at least 10 characters.');
+  }
+  const {username,email,password}=input.data;
+
+  const {data:existingUsername,error:nameErr}=await supabase
+    .from('profiles')
+    .select('id')
+    .eq('username_key',username.trim().toLowerCase())
+    .maybeSingle();
+  if(nameErr){
+    if(nameErr.code==='42P01'||nameErr.code==='PGRST205'){
+      return fail(res,503,'Database tables are not set up yet. Run supabase/schema.sql in your Supabase SQL Editor first.');
+    }
+    throw nameErr;
+  }
+  if(existingUsername)return fail(res,409,'That username is already taken.');
+
+  const {data:created,error:createErr}=await supabase.auth.admin.createUser({
+    email,
+    password,
+    email_confirm:true,
+    user_metadata:{username}
+  });
+  if(createErr){
+    const msg=createErr.message||'Could not create your account.';
+    const lower=msg.toLowerCase();
+    if(lower.includes('already been registered')||lower.includes('already registered')||lower.includes('already exists')||createErr.status===422){
+      return fail(res,409,'An account with that email already exists. Try signing in instead.');
+    }
+    if(lower.includes('invalid api key')||createErr.status===401){
+      return fail(res,503,'Supabase rejected the API key. Double-check SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.');
+    }
+    return fail(res,createErr.status&&createErr.status>=400&&createErr.status<500?createErr.status:500,msg);
+  }
+
+  const authUser=created?.user;
+  if(!authUser)return fail(res,500,'Could not create your account.');
+
+  const {data:profileRow,error:profileErr}=await supabase
+    .from('profiles')
+    .insert({id:authUser.id,username,password_hash:'supabase-auth'})
+    .select('id,username,about,rating,completed_projects,profile_complete')
+    .single();
+  if(profileErr){
+    await supabase.auth.admin.deleteUser(authUser.id).catch(()=>{});
+    if(profileErr.code==='23505')return fail(res,409,'That username is already taken.');
+    throw profileErr;
+  }
+
+  const {data:signInData,error:signInErr}=await runAuthAction(client=>client.auth.signInWithPassword({
+    email,
+    password
+  }));
+  if(signInErr||!signInData?.session?.access_token){
+    return res.status(201).json({
+      created:true,
+      message:'Account created! Sign in with your email and password to set up your profile.'
+    });
+  }
+
+  const profile=ownProfile(safeProfile(profileRow),signInData.user||authUser);
+  return res.status(201).json({
+    token:signInData.session.access_token,
+    refreshToken:signInData.session.refresh_token,
+    expiresAt:signInData.session.expires_at,
+    profile
+  });
+}));
+
+app.post('/api/auth/login',rateLimit('login',25,15*60*1000),asyncRoute(async(req,res)=>{
+  const input=z.object({
+    email:emailSchema,
+    password:z.string().min(1).max(128)
+  }).safeParse(req.body);
+  if(!input.success)return fail(res,400,'Enter a valid email address and your password.');
+
+  const {data,error}=await runAuthAction(client=>client.auth.signInWithPassword({
+    email:input.data.email,
+    password:input.data.password
+  }));
+  if(error){
+    const lower=(error.message||'').toLowerCase();
+    if(lower.includes('email not confirmed')){
+      return fail(res,403,'This older account is still pending email confirmation in Supabase. Confirm or delete it in Authentication → Users, then try again.');
+    }
+    if(lower.includes('invalid api key')){
+      return fail(res,503,'Supabase rejected the API key. Double-check SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.');
+    }
+    return fail(res,401,'Email or password was not correct.');
+  }
+  if(!data?.user||!data?.session?.access_token){
+    return fail(res,401,'Email or password was not correct.');
+  }
+
+  const profile=await ensureProfileForAuthUser(data.user);
+  res.json({
+    token:data.session.access_token,
+    refreshToken:data.session.refresh_token,
+    expiresAt:data.session.expires_at,
+    profile:ownProfile(profile,data.user)
+  });
+}));
+
+app.post('/api/auth/refresh',rateLimit('refresh',40,15*60*1000),asyncRoute(async(req,res)=>{
+  const parsed=z.object({refreshToken:z.string().trim().min(10).max(4096)}).safeParse(req.body);
+  if(!parsed.success)return fail(res,400,'Missing refresh token.');
+  const {data,error}=await runAuthAction(client=>client.auth.refreshSession({refresh_token:parsed.data.refreshToken}));
+  if(error||!data?.session?.access_token){
+    return fail(res,401,'Session expired. Please sign in again.');
+  }
+  res.json({
+    token:data.session.access_token,
+    refreshToken:data.session.refresh_token,
+    expiresAt:data.session.expires_at
+  });
+}));
+
+app.post('/api/auth/logout',asyncRoute(async(req,res)=>{
+  const token=extractBearer(req);
+  if(token){
+    await supabase.auth.admin.signOut(token,'local').catch(()=>{});
+  }
+  res.json({ok:true});
+}));
+
+app.get('/api/me',auth,asyncRoute(async(req,res)=>{
+  const profile=await ensureProfileForAuthUser(req.authUser);
+  res.json(ownProfile(profile,req.authUser));
+}));
+
+app.put('/api/me/profile',auth,asyncRoute(async(req,res)=>{
+  const parsed=profileSchema.safeParse(req.body);
+  if(!parsed.success)return fail(res,400,'Check your roles, star ratings (1 to 5), and description fields.');
+  const about=parsed.data.about;
+  const skills=dedupeRoles(parsed.data.skills);
+  const {requirements,optionalRequirements,prohibitedRoles}=normalizeLookingFor(
+    parsed.data.requirements,
+    parsed.data.optionalRequirements,
+    parsed.data.prohibitedRoles
+  );
+  const existing=await ensureProfileForAuthUser(req.authUser);
+  const skillAvg=computeSkillAverage(skills);
+  const profilePatch={about,profile_complete:skills.length>0};
+  if((existing?.ratedProjectsCount||0)<MIN_RATED_PROJECTS_FOR_PUBLIC_RATING&&skillAvg!==null){
+    profilePatch.rating=skillAvg;
+  }
+  const {error}=await supabase.from('profiles').update(profilePatch).eq('id',req.userId);
+  if(error)throw error;
+  await replaceSkills(req.userId,skills);
+  await replaceRequirements(req.userId,requirements,optionalRequirements,prohibitedRoles);
+  const activeProj=await currentProject(req.userId);
+  if(activeProj?.id){
+    await syncTeamSnapshot(activeProj.id).catch(()=>{});
+  }
+  res.json(ownProfile(await getProfile(req.userId),req.authUser));
+}));
+
+function parseRoleFilterParam(raw){
+  if(!raw)return [];
+  try{
+    const parsed=typeof raw==='string'?JSON.parse(raw):raw;
+    if(!Array.isArray(parsed))return [];
+    return parsed
+      .slice(0,25)
+      .map(item=>({
+        role:String(item?.role||'').trim().slice(0,60),
+        minRating:clampStars(item?.minRating,1)
+      }))
+      .filter(item=>item.role.length>0);
+  }catch{
+    return [];
+  }
+}
+
+function matchedRoleNames(needs,skills){
+  if(!Array.isArray(needs)||!needs.length||!Array.isArray(skills)||!skills.length)return [];
+  return needs.filter(need=>roleMatches(need,skills)).map(need=>need.role);
+}
+
+app.get('/api/people/suggestions',auth,asyncRoute(async(req,res)=>{
+  const me=await getProfile(req.userId);
+  if(!me?.profileComplete)return fail(res,409,'Finish your profile first.');
+  if(await currentProject(req.userId))return res.json([]);
+  const candidates=await availableProfiles(req.userId);
+  const matches=candidates
+    .filter(person=>
+      !hasProhibitedRole(me.prohibitedRoles,person.skills)&&
+      !hasProhibitedRole(person.prohibitedRoles,me.skills)&&
+      hasExactNeeds(me.requirements,person.skills)&&
+      hasExactNeeds(person.requirements,me.skills)
+    )
+    .map(person=>{
+      const reqHits=matchedRoleNames(me.requirements,person.skills);
+      const optHits=matchedRoleNames(me.optionalRequirements,person.skills);
+      return {
+        person,
+        sortRating:Number(person.rating||0),
+        sortCompleted:Number(person.completedProjects||0),
+        coverage:reqHits.length,
+        matchCount:reqHits.length+matchCount(person.requirements,me.skills),
+        optionalMatched:optHits.length,
+        mutualOptionalCount:optHits.length+matchCount(person.optionalRequirements,me.skills),
+        matchedRequiredRoles:reqHits,
+        matchedOptionalRoles:optHits
+      };
+    });
+  matches.sort((a,b)=>b.mutualOptionalCount-a.mutualOptionalCount||b.sortRating-a.sortRating||b.sortCompleted-a.sortCompleted);
+  res.json(matches.map(m=>({
+    ...redactProfileForViewer(m.person,req.userId),
+    coverage:m.coverage,
+    matchCount:m.matchCount,
+    optionalMatched:m.optionalMatched,
+    mutualOptionalCount:m.mutualOptionalCount,
+    matchedRequiredRoles:m.matchedRequiredRoles,
+    matchedOptionalRoles:m.matchedOptionalRoles
+  })));
+}));
+
+app.get('/api/people/search',auth,asyncRoute(async(req,res)=>{
+  const q=String(req.query.q||'').trim().slice(0,100).toLowerCase();
+  const role=String(req.query.role||'').trim();
+  const minRating=req.query.minRating!==undefined?clampStars(req.query.minRating,1):1;
+  const rawMinProfile=Number(req.query.minProfileRating);
+  const minProfileRating=Number.isFinite(rawMinProfile)&&rawMinProfile>0&&rawMinProfile<=5?rawMinProfile:0;
+  const requiredFilters=parseRoleFilterParam(req.query.required);
+  const optionalFilters=parseRoleFilterParam(req.query.optional);
+  const matchAll=req.query.matchAll==='1'||req.query.matchAll==='true';
+  const sortMode=['match','rating','projects','name'].includes(String(req.query.sort||''))
+    ? String(req.query.sort)
+    : 'rating';
+  const wantMeta=req.query.meta==='1'||req.query.meta==='true';
+  const wantTeamFit=req.query.includeTeamFit==='1'||req.query.includeTeamFit==='true';
+
+  const rawExclude=req.query.exclude;
+  let excludedRoles=[];
+  if(typeof rawExclude==='string'&&rawExclude.trim().startsWith('[')){
+    try{
+      const arr=JSON.parse(rawExclude);
+      if(Array.isArray(arr))excludedRoles=arr.slice(0,40).map(r=>String(r||'').trim()).filter(Boolean);
+    }catch{excludedRoles=[];}
+  }else{
+    excludedRoles=(Array.isArray(rawExclude)?rawExclude:String(rawExclude||'').split(','))
+      .slice(0,40)
+      .map(r=>String(r||'').trim())
+      .filter(Boolean);
+  }
+
+  const allAvailable=await availableProfiles(req.userId);
+  let activeTeamProfile=null;
+  if(wantTeamFit){
+    const activeProj=await currentProject(req.userId);
+    if(activeProj?.id){
+      const [team]=await loadActiveTeams([activeProj.id]);
+      activeTeamProfile=team?.teamProfile||null;
+    }
+  }
+
+  let excludedByProhibited=0;
+  const scored=[];
+  for(const p of allAvailable){
+    const matchesText=!q||
+      p.username.toLowerCase().includes(q)||
+      (p.about||'').toLowerCase().includes(q)||
+      p.skills.some(s=>s.role.toLowerCase().includes(q))||
+      (p.requirements||[]).some(r=>r.role.toLowerCase().includes(q));
+    if(!matchesText)continue;
+    if(role&&!p.skills.some(s=>s.role.toLowerCase()===role.toLowerCase()&&clampStars(s.selfRating,3)>=minRating)){
+      continue;
+    }
+    if(minProfileRating>0&&Number(p.rating||0)<minProfileRating){
+      continue;
+    }
+    const reqHits=matchedRoleNames(requiredFilters,p.skills);
+    const optHits=matchedRoleNames(optionalFilters,p.skills);
+    if(requiredFilters.length){
+      const passesReq=matchAll?reqHits.length===requiredFilters.length:reqHits.length>0;
+      if(!passesReq)continue;
+    }
+    if(excludedRoles.length&&hasProhibitedRole(excludedRoles,p.skills)){
+      excludedByProhibited+=1;
+      continue;
+    }
+    scored.push({
+      person:p,
+      sortRating:Number(p.rating||0),
+      sortCompleted:Number(p.completedProjects||0),
+      coverage:reqHits.length,
+      optionalMatched:optHits.length,
+      matchedRequiredRoles:reqHits,
+      matchedOptionalRoles:optHits,
+      teamFit:activeTeamProfile?summarizeTeamFit(p,activeTeamProfile):undefined
+    });
+  }
+
+  const cmpRating=(a,b)=>b.sortRating-a.sortRating||b.sortCompleted-a.sortCompleted;
+  scored.sort((a,b)=>{
+    if(sortMode==='projects')return b.sortCompleted-a.sortCompleted||cmpRating(a,b)||a.person.username.localeCompare(b.person.username);
+    if(sortMode==='name')return a.person.username.localeCompare(b.person.username);
+    if(sortMode==='match')return (b.coverage-a.coverage)||(b.optionalMatched-a.optionalMatched)||cmpRating(a,b)||a.person.username.localeCompare(b.person.username);
+    return cmpRating(a,b)||a.person.username.localeCompare(b.person.username);
+  });
+
+  const redacted=scored.map(item=>({
+    ...redactProfileForViewer(item.person,req.userId),
+    coverage:item.coverage,
+    optionalMatched:item.optionalMatched,
+    matchedRequiredRoles:item.matchedRequiredRoles,
+    matchedOptionalRoles:item.matchedOptionalRoles,
+    ...(item.teamFit!==undefined?{teamFit:item.teamFit}:{})
+  }));
+
+  if(wantMeta){
+    return res.json({
+      rows:redacted,
+      totalAvailable:allAvailable.length,
+      excludedByProhibited
+    });
+  }
+  res.json(redacted);
+}));
+
+async function enrichInviteRows(rows,viewerId=null){
+  if(!rows?.length)return [];
+  const profileIds=[...new Set(rows.flatMap(r=>[r.sender_id,r.recipient_id]).filter(Boolean))];
+  const profiles=await publicProfiles(profileIds);
+  const byId=new Map(profiles.map(p=>[p.id,redactProfileForViewer(p,viewerId)]));
+  return rows.map(row=>({
+    ...row,
+    senderProfile:byId.get(row.sender_id)||null,
+    recipientProfile:byId.get(row.recipient_id)||null
+  }));
+}
+
+app.post('/api/invites',auth,asyncRoute(async(req,res)=>{
+  const parsed=z.object({
+    recipientId:z.string().uuid(),
+    idea:z.string().trim().min(10).max(500),
+    source:z.enum(['suggestion','search','team']),
+    projectId:z.string().uuid().optional()
+  }).safeParse(req.body);
+  if(!parsed.success)return fail(res,400,'Write a project idea of at least 10 characters.');
+  if(parsed.data.recipientId===req.userId)return fail(res,400,'Choose another member.');
+
+  const recipient=await getProfile(parsed.data.recipientId);
+  if(!recipient||!recipient.profileComplete)return fail(res,404,'Member profile not found.');
+
+  if(parsed.data.projectId){
+    const {data:memberRow}=await supabase
+      .from('project_members')
+      .select('profile_id')
+      .eq('project_id',parsed.data.projectId)
+      .eq('profile_id',req.userId)
+      .is('left_at',null)
+      .maybeSingle();
+    if(!memberRow)return fail(res,403,'Only current project members can send a team invite.');
+  }else if(await currentProject(req.userId)){
+    return fail(res,409,'You are already working on a project.');
+  }
+
+  if(await currentProject(parsed.data.recipientId))return fail(res,409,'That member is already working on a project.');
+
+  let dupQuery=supabase
+    .from('invites')
+    .select('id')
+    .eq('sender_id',req.userId)
+    .eq('recipient_id',parsed.data.recipientId)
+    .eq('status','pending');
+  dupQuery=parsed.data.projectId?dupQuery.eq('project_id',parsed.data.projectId):dupQuery.is('project_id',null);
+  const {data:existing}=await dupQuery.maybeSingle();
+  if(existing)return fail(res,409,'You already have a pending invitation to this member.');
+
+  const {data,error}=await supabase
+    .from('invites')
+    .insert({sender_id:req.userId,recipient_id:parsed.data.recipientId,idea:parsed.data.idea,source:parsed.data.projectId?'team':parsed.data.source,project_id:parsed.data.projectId||null})
+    .select()
+    .single();
+  if(error)throw error;
+  const [enriched]=await enrichInviteRows([data],req.userId);
+  res.status(201).json(enriched||data);
+}));
+
+app.get('/api/invites/sent',auth,asyncRoute(async(req,res)=>{
+  const statusFilter=z.enum(['pending','accepted','chat_only','passed','expired']).safeParse(req.query.status);
+  let query=supabase
+    .from('invites')
+    .select('*')
+    .eq('sender_id',req.userId)
+    .order('created_at',{ascending:false})
+    .limit(100);
+  if(statusFilter.success)query=query.eq('status',statusFilter.data);
+  const {data,error}=await query;
+  if(error)throw error;
+  res.json(await enrichInviteRows(data||[],req.userId));
+}));
+
+app.get('/api/invites',auth,asyncRoute(async(req,res)=>{
+  const statusFilter=z.enum(['pending','accepted','chat_only','passed','expired']).safeParse(req.query.status);
+  let query=supabase
+    .from('invites')
+    .select('*')
+    .eq('recipient_id',req.userId)
+    .order('created_at',{ascending:false})
+    .limit(100);
+  if(statusFilter.success)query=query.eq('status',statusFilter.data);
+  const {data,error}=await query;
+  if(error)throw error;
+  res.json(await enrichInviteRows(data||[],req.userId));
+}));
+
+app.delete('/api/invites/:id',auth,asyncRoute(async(req,res)=>{
+  const idCheck=z.string().uuid().safeParse(req.params.id);
+  if(!idCheck.success)return fail(res,400,'Invalid invite ID.');
+  const {data:existing,error:findErr}=await supabase
+    .from('invites')
+    .select('id,status')
+    .eq('id',idCheck.data)
+    .eq('sender_id',req.userId)
+    .maybeSingle();
+  if(findErr)throw findErr;
+  if(!existing)return fail(res,404,'Invitation not found.');
+  if(existing.status!=='pending')return fail(res,409,'Only pending invitations can be withdrawn.');
+  const {error:delErr}=await supabase
+    .from('invites')
+    .delete()
+    .eq('id',existing.id)
+    .eq('sender_id',req.userId)
+    .eq('status','pending');
+  if(delErr)throw delErr;
+  res.json({ok:true,id:existing.id});
+}));
+
+app.post('/api/invites/:id/respond',auth,asyncRoute(async(req,res)=>{
+  const idCheck=z.string().uuid().safeParse(req.params.id);
+  if(!idCheck.success)return fail(res,400,'Invalid invite ID.');
+  const choice=z.enum(['accept','chat_only','pass']).safeParse(req.body.choice);
+  if(!choice.success)return fail(res,400,'Choose accept, chat only, or pass.');
+  const {data:invite,error}=await supabase
+    .from('invites')
+    .select('*')
+    .eq('id',idCheck.data)
+    .eq('recipient_id',req.userId)
+    .eq('status','pending')
+    .maybeSingle();
+  if(error)throw error;
+  if(!invite)return fail(res,404,'Invite not found.');
+  let project=null;
+  if(choice.data==='accept'){
+    if(await currentProject(req.userId))return fail(res,409,'Finish or leave your current project before accepting.');
+    if(invite.project_id){
+      const {data:prevJr}=await supabase
+        .from('join_requests')
+        .select('id,status')
+        .eq('project_id',invite.project_id)
+        .eq('candidate_id',req.userId)
+        .maybeSingle();
+      if(prevJr?.id&&prevJr.status!=='voting'){
+        await supabase.from('join_votes').delete().eq('request_id',prevJr.id);
+      }
+      const {data:jr,error:e}=await supabase
+        .from('join_requests')
+        .upsert({project_id:invite.project_id,candidate_id:req.userId,status:'voting'},{onConflict:'project_id,candidate_id'})
+        .select()
+        .single();
+      if(e)throw e;
+      const [senderProf,recipientProf]=await publicProfiles([invite.sender_id,req.userId]);
+      // Record the inviting member's automatic Yes vote if still on the team
+      await supabase
+        .from('join_votes')
+        .upsert({request_id:jr.id,voter_id:invite.sender_id,approve:true},{onConflict:'request_id,voter_id'});
+      await postProjectSystemMessage(
+        invite.project_id,
+        `${recipientProf?.username||'A member'} accepted ${senderProf?.username||'a teammate'}'s team invite and entered the team vote queue.`
+      );
+      const outcome=await evaluateJoinRequestVote(invite.project_id,jr.id).catch(()=>null);
+      project=outcome?.outcome==='approved'?(outcome.team||{joinRequest:jr}):{joinRequest:jr};
+    }else{
+      if(await currentProject(invite.sender_id))return fail(res,409,'The sender is already working on another project.');
+      const {data:p,error:e}=await supabase
+        .from('projects')
+        .insert({name:`${invite.idea.slice(0,60)}`,idea:invite.idea,created_by:invite.sender_id})
+        .select()
+        .single();
+      if(e)throw e;
+      await supabase.from('project_members').insert([{project_id:p.id,profile_id:invite.sender_id},{project_id:p.id,profile_id:req.userId}]);
+      project=(await syncTeamSnapshot(p.id).catch(()=>null))||p;
+      const names=(project.members||[]).map(m=>m.username).filter(Boolean);
+      await postProjectSystemMessage(
+        p.id,
+        names.length>=2
+          ? `${names.join(' and ')} formed the team. Project chat is ready.`
+          : 'Your active project chat is ready.'
+      );
+    }
+  }
+  const status=choice.data==='accept'?'accepted':choice.data==='pass'?'passed':'chat_only';
+  const {error:e}=await supabase.from('invites').update({status,responded_at:new Date().toISOString()}).eq('id',invite.id);
+  if(e)throw e;
+  const safeProject=project&&Array.isArray(project.members)?redactTeamForViewer(project,req.userId):project;
+  res.json({status,project:safeProject});
+}));
+
+app.post('/api/projects/:id/invites',auth,asyncRoute(async(req,res)=>{
+  const idCheck=z.string().uuid().safeParse(req.params.id);
+  if(!idCheck.success)return fail(res,400,'Invalid project ID.');
+  const parsed=z.object({recipientId:z.string().uuid(),idea:z.string().trim().min(10).max(500)}).safeParse(req.body);
+  if(!parsed.success)return fail(res,400,'Write a project idea of at least 10 characters.');
+  if(parsed.data.recipientId===req.userId)return fail(res,400,'Choose another member.');
+  const {data:m}=await supabase
+    .from('project_members')
+    .select('profile_id')
+    .eq('project_id',idCheck.data)
+    .eq('profile_id',req.userId)
+    .is('left_at',null)
+    .maybeSingle();
+  if(!m)return fail(res,403,'Only current project members can invite someone.');
+  const recipient=await getProfile(parsed.data.recipientId);
+  if(!recipient||!recipient.profileComplete)return fail(res,404,'Member profile not found.');
+  if(await currentProject(parsed.data.recipientId))return fail(res,409,'That person is already working on a project.');
+  const {data:dup}=await supabase
+    .from('invites')
+    .select('id')
+    .eq('project_id',idCheck.data)
+    .eq('recipient_id',parsed.data.recipientId)
+    .eq('status','pending')
+    .maybeSingle();
+  if(dup)return fail(res,409,'Your project already has a pending invitation to this member.');
+  const {data,error}=await supabase
+    .from('invites')
+    .insert({sender_id:req.userId,recipient_id:parsed.data.recipientId,project_id:idCheck.data,idea:parsed.data.idea,source:'team'})
+    .select()
+    .single();
+  if(error)throw error;
+  const [enriched]=await enrichInviteRows([data],req.userId);
+  res.status(201).json(enriched||data);
+}));
+
+app.get('/api/teams/suggestions',auth,asyncRoute(async(req,res)=>{
+  const me=await getProfile(req.userId);
+  if(!me?.profileComplete)return fail(res,409,'Finish your profile first.');
+  const active=await currentProject(req.userId);
+  if(active){
+    return res.json({
+      teams:[],
+      stats:{
+        onActiveProject:true,
+        totalActiveTeams:0,
+        matchedCount:0,
+        hiddenByTeamProhibited:0,
+        hiddenByUserProhibitsRequired:0,
+        hiddenByUserProhibitsOffered:0,
+        hiddenByNoMutualFit:0
+      }
+    });
+  }
+  const [allTeams,myReqRes]=await Promise.all([
+    loadActiveTeams(),
+    supabase
+      .from('join_requests')
+      .select('id,project_id,status')
+      .eq('candidate_id',req.userId)
+      .eq('status','voting')
+  ]);
+  if(myReqRes.error)throw myReqRes.error;
+  const pendingByProject=new Map((myReqRes.data||[]).map(r=>[r.project_id,r]));
+  const otherTeams=allTeams.filter(team=>!team.members.some(m=>m.id===req.userId));
+
+  const stats={
+    onActiveProject:false,
+    totalActiveTeams:otherTeams.length,
+    matchedCount:0,
+    hiddenByTeamProhibited:0,
+    hiddenByUserProhibitsRequired:0,
+    hiddenByUserProhibitsOffered:0,
+    hiddenByNoMutualFit:0
+  };
+  const suggested=[];
+  for(const team of otherTeams){
+    const result=evaluateTeamMatch(me,team.teamProfile);
+    if(!result.eligible){
+      if(result.reason==='team_prohibits_user_role')stats.hiddenByTeamProhibited+=1;
+      else if(result.reason==='user_prohibits_team_required')stats.hiddenByUserProhibitsRequired+=1;
+      else if(result.reason==='user_prohibits_team_offered')stats.hiddenByUserProhibitsOffered+=1;
+      else stats.hiddenByNoMutualFit+=1;
+      continue;
+    }
+    const pendingReq=pendingByProject.get(team.id);
+    suggested.push({
+      id:team.id,
+      name:team.name,
+      idea:team.idea,
+      status:team.status,
+      created_at:team.created_at,
+      members:team.members,
+      teamProfile:team.teamProfile,
+      match:result,
+      joinRequestStatus:pendingReq?'voting':null,
+      joinRequestId:pendingReq?.id||null
+    });
+  }
+  suggested.sort(compareTeamSuggestions);
+  stats.matchedCount=suggested.length;
+  const redactedTeams=suggested.map(item=>({
+    ...item,
+    members:item.members.map(m=>redactProfileForViewer(m,req.userId)),
+    teamProfile:redactTeamProfileForViewer(item.teamProfile,item.members),
+    match:redactTeamMatchForViewer(item.match)
+  }));
+  res.json({teams:redactedTeams,stats});
+}));
+
+app.post('/api/projects/:id/join-requests',auth,asyncRoute(async(req,res)=>{
+  const idCheck=z.string().uuid().safeParse(req.params.id);
+  if(!idCheck.success)return fail(res,400,'Invalid team ID.');
+  const me=await getProfile(req.userId);
+  if(!me?.profileComplete)return fail(res,409,'Finish your profile first.');
+  if(await currentProject(req.userId))return fail(res,409,'Finish or leave your current project before requesting to join a team.');
+  const [team]=await loadActiveTeams([idCheck.data]);
+  if(!team)return fail(res,404,'Active team not found.');
+  if(team.members.some(m=>m.id===req.userId))return fail(res,409,'You are already a member of this team.');
+
+  const check=evaluateTeamMatch(me,team.teamProfile);
+  if(check.reason==='team_prohibits_user_role'){
+    return fail(res,409,'Cannot request to join: one of your roles is prohibited by this team.');
+  }
+  if(check.reason==='user_prohibits_team_required'){
+    return fail(res,409,'Cannot request to join: you prohibit a role required by this team.');
+  }
+  if(check.reason==='user_prohibits_team_offered'){
+    return fail(res,409,'Cannot request to join: you prohibit a role offered by this team.');
+  }
+
+  const {data:existing}=await supabase
+    .from('join_requests')
+    .select('id,status')
+    .eq('project_id',idCheck.data)
+    .eq('candidate_id',req.userId)
+    .maybeSingle();
+  if(existing&&existing.status==='voting'){
+    return fail(res,409,'You already have a pending join request for this team.');
+  }
+  if(existing?.id){
+    await supabase.from('join_votes').delete().eq('request_id',existing.id);
+  }
+  const {data:jr,error}=await supabase
+    .from('join_requests')
+    .upsert({project_id:idCheck.data,candidate_id:req.userId,status:'voting'},{onConflict:'project_id,candidate_id'})
+    .select('id,project_id,candidate_id,status,created_at')
+    .single();
+  if(error)throw error;
+  res.status(201).json(jr);
+}));
+
+app.delete('/api/projects/:id/join-requests/me',auth,asyncRoute(async(req,res)=>{
+  const idCheck=z.string().uuid().safeParse(req.params.id);
+  if(!idCheck.success)return fail(res,400,'Invalid team ID.');
+  const {data:existing,error:findErr}=await supabase
+    .from('join_requests')
+    .select('id,status')
+    .eq('project_id',idCheck.data)
+    .eq('candidate_id',req.userId)
+    .eq('status','voting')
+    .maybeSingle();
+  if(findErr)throw findErr;
+  if(!existing)return fail(res,404,'No pending join request found for this team.');
+  const {error:delErr}=await supabase
+    .from('join_requests')
+    .delete()
+    .eq('id',existing.id)
+    .eq('candidate_id',req.userId)
+    .eq('status','voting');
+  if(delErr)throw delErr;
+  res.json({ok:true,id:existing.id});
+}));
+
+app.get('/api/projects/history',auth,asyncRoute(async(req,res)=>{
+  const items=await buildProjectHistoryForUser(req.userId);
+  const pendingRatingsTotal=items.reduce((sum,p)=>sum+(p.pendingRatingCount||0),0);
+  res.json({projects:items,pendingRatingsTotal});
+}));
+
+app.get('/api/projects/current',auth,asyncRoute(async(req,res)=>{
+  const p=await currentProject(req.userId);
+  if(!p)return res.json(null);
+  const [team]=await loadActiveTeams([p.id]);
+  if(!team)return res.json(null);
+  const activeIds=team.members.map(m=>m.id);
+  const [closeVotesMap,kickProposals,historyList]=await Promise.all([
+    getCloseVotesMap(p.id).catch(()=>({})),
+    enrichKickProposals(p.id,activeIds,req.userId).catch(()=>[]),
+    buildProjectHistoryForUser(req.userId,[p.id]).catch(()=>[])
+  ]);
+  const hist=historyList[0]||null;
+  const closeVote=evaluateCloseVotes(closeVotesMap,activeIds);
+  const safeTeam=redactTeamForViewer(team,req.userId);
+  res.json({
+    ...safeTeam,
+    allMembers:hist?.allMembers||safeTeam.members,
+    ratableMembers:hist?.ratableMembers||[],
+    nonOverlappingMembers:hist?.nonOverlappingMembers||[],
+    myRatings:hist?.myRatings||{},
+    myMembership:hist?.myMembership||null,
+    closeVote,
+    kickProposals,
+    kickThreshold:kickVoteThreshold(activeIds.length)
+  });
+}));
+
+app.get('/api/projects/:id/join-requests',auth,asyncRoute(async(req,res)=>{
+  const idCheck=z.string().uuid().safeParse(req.params.id);
+  if(!idCheck.success)return fail(res,400,'Invalid project ID.');
+  const {data:m}=await supabase
+    .from('project_members')
+    .select('profile_id')
+    .eq('project_id',idCheck.data)
+    .eq('profile_id',req.userId)
+    .is('left_at',null)
+    .maybeSingle();
+  if(!m)return fail(res,403,'Project members only.');
+  const {data,error}=await supabase
+    .from('join_requests')
+    .select('*,votes:join_votes(voter_id,approve)')
+    .eq('project_id',idCheck.data)
+    .eq('status','voting');
+  if(error)throw error;
+  const rows=data||[];
+  const candidateIds=[...new Set(rows.map(r=>r.candidate_id).filter(Boolean))];
+  const [profiles,teams]=await Promise.all([
+    publicProfiles(candidateIds),
+    loadActiveTeams([idCheck.data]).catch(()=>[])
+  ]);
+  const teamProfile=teams[0]?.teamProfile||null;
+  const byId=new Map(profiles.map(p=>[p.id,p]));
+  res.json(rows.map(r=>{
+    const raw=byId.get(r.candidate_id)||null;
+    const fit=raw&&teamProfile?summarizeTeamFit(raw,teamProfile):null;
+    return {
+      ...r,
+      candidateProfile:raw?redactProfileForViewer(raw,req.userId):null,
+      teamFit:fit
+    };
+  }));
+}));
+
+app.post('/api/projects/:id/nominate',auth,asyncRoute(async(req,res)=>{
+  const projectId=z.string().uuid().safeParse(req.params.id);
+  if(!projectId.success)return fail(res,400,'Invalid project ID.');
+  const parsed=z.object({candidateId:z.string().uuid()}).safeParse(req.body);
+  if(!parsed.success)return fail(res,400,'Choose a valid member to propose.');
+  if(parsed.data.candidateId===req.userId)return fail(res,400,'You are already on this team.');
+
+  const access=await requireActiveProjectMember(projectId.data,req.userId,{requireActiveProject:true});
+  if(access.error)return fail(res,access.error,access.message);
+
+  const [team]=await loadActiveTeams([projectId.data]);
+  if(!team)return fail(res,404,'Active team not found.');
+  if(team.members.some(m=>m.id===parsed.data.candidateId)){
+    return fail(res,409,'That person is already a member of your team.');
+  }
+
+  const candidate=await getProfile(parsed.data.candidateId);
+  if(!candidate||!candidate.profileComplete){
+    return fail(res,404,'Member profile not found or incomplete.');
+  }
+  if(await currentProject(parsed.data.candidateId)){
+    return fail(res,409,'That person is already working on an active project.');
+  }
+
+  // Enforce the same prohibited-role protections server-side
+  const matchCheck=evaluateTeamMatch(candidate,team.teamProfile);
+  if(matchCheck.reason==='team_prohibits_user_role'){
+    return fail(res,409,`Cannot propose ${candidate.username}: they hold a role prohibited by your team.`);
+  }
+  if(matchCheck.reason==='user_prohibits_team_required'){
+    return fail(res,409,`Cannot propose ${candidate.username}: they prohibit a role required by your team.`);
+  }
+  if(matchCheck.reason==='user_prohibits_team_offered'){
+    return fail(res,409,`Cannot propose ${candidate.username}: they prohibit a role offered by your team.`);
+  }
+
+  const {data:existing}=await supabase
+    .from('join_requests')
+    .select('id,status')
+    .eq('project_id',projectId.data)
+    .eq('candidate_id',parsed.data.candidateId)
+    .maybeSingle();
+  if(existing?.status==='voting'){
+    return fail(res,409,`${candidate.username} is already waiting in the team vote queue.`);
+  }
+  if(existing?.id){
+    await supabase.from('join_votes').delete().eq('request_id',existing.id);
+  }
+
+  const {data:jr,error}=await supabase
+    .from('join_requests')
+    .upsert({project_id:projectId.data,candidate_id:parsed.data.candidateId,status:'voting'},{onConflict:'project_id,candidate_id'})
+    .select('id,project_id,candidate_id,status,created_at')
+    .single();
+  if(error)throw error;
+
+  // Nominator automatically casts an initial Yes vote
+  const {error:voteErr}=await supabase
+    .from('join_votes')
+    .upsert({request_id:jr.id,voter_id:req.userId,approve:true},{onConflict:'request_id,voter_id'});
+  if(voteErr)throw voteErr;
+
+  const nominator=team.members.find(m=>m.id===req.userId);
+  await postProjectSystemMessage(
+    projectId.data,
+    `${nominator?.username||'A teammate'} proposed adding ${candidate.username} by team vote.`
+  );
+
+  const result=await evaluateJoinRequestVote(projectId.data,jr.id);
+  const safeResult={
+    ...result,
+    ...(result.candidate?{candidate:redactProfileForViewer(result.candidate,req.userId)}:{}),
+    ...(result.selected?{selected:redactProfileForViewer(result.selected,req.userId)}:{}),
+    ...(result.team?{team:redactTeamForViewer(result.team,req.userId)}:{})
+  };
+  res.status(201).json({
+    request:{
+      ...jr,
+      candidateProfile:safeResult.candidate||safeResult.selected||null,
+      teamFit:summarizeTeamFit(candidate,team.teamProfile),
+      votes:Object.entries(result.votes||{}).map(([voter_id,approve])=>({voter_id,approve}))
+    },
+    ...safeResult
+  });
+}));
+
+app.delete('/api/projects/:id/join-requests/:requestId',auth,asyncRoute(async(req,res)=>{
+  const projectId=z.string().uuid().safeParse(req.params.id);
+  const requestId=z.string().uuid().safeParse(req.params.requestId);
+  if(!projectId.success||!requestId.success)return fail(res,400,'Invalid request ID.');
+  const access=await requireActiveProjectMember(projectId.data,req.userId,{requireActiveProject:true});
+  if(access.error)return fail(res,access.error,access.message);
+  const {data:existing,error:findErr}=await supabase
+    .from('join_requests')
+    .select('id,candidate_id,status')
+    .eq('id',requestId.data)
+    .eq('project_id',projectId.data)
+    .eq('status','voting')
+    .maybeSingle();
+  if(findErr)throw findErr;
+  if(!existing)return fail(res,404,'Waiting candidate not found.');
+  const {error:delErr}=await supabase
+    .from('join_requests')
+    .delete()
+    .eq('id',existing.id)
+    .eq('project_id',projectId.data)
+    .eq('status','voting');
+  if(delErr)throw delErr;
+  res.json({ok:true,id:existing.id});
+}));
+
+app.post('/api/projects/:id/join-requests/:requestId/vote',auth,asyncRoute(async(req,res)=>{
+  const projectId=z.string().uuid().safeParse(req.params.id);
+  const requestId=z.string().uuid().safeParse(req.params.requestId);
+  if(!projectId.success||!requestId.success)return fail(res,400,'Invalid request ID.');
+  const parsed=z.object({approve:z.boolean()}).safeParse(req.body);
+  if(!parsed.success)return fail(res,400,'Choose approve or pass.');
+  const access=await requireActiveProjectMember(projectId.data,req.userId,{requireActiveProject:true});
+  if(access.error)return fail(res,access.error,access.message);
+  const {data:request}=await supabase
+    .from('join_requests')
+    .select('id,project_id,status')
+    .eq('id',requestId.data)
+    .eq('project_id',projectId.data)
+    .maybeSingle();
+  if(!request||request.status!=='voting')return fail(res,404,'Join request not found.');
+  const {error}=await supabase
+    .from('join_votes')
+    .upsert({request_id:request.id,voter_id:req.userId,approve:parsed.data.approve},{onConflict:'request_id,voter_id'});
+  if(error)throw error;
+  const result=await evaluateJoinRequestVote(projectId.data,request.id);
+  res.json({
+    ok:true,
+    ...result,
+    ...(result.candidate?{candidate:redactProfileForViewer(result.candidate,req.userId)}:{}),
+    ...(result.selected?{selected:redactProfileForViewer(result.selected,req.userId)}:{}),
+    ...(result.team?{team:redactTeamForViewer(result.team,req.userId)}:{})
+  });
+}));
+
+app.get('/api/projects/:id/messages',auth,asyncRoute(async(req,res)=>{
+  const projectId=z.string().uuid().safeParse(req.params.id);
+  if(!projectId.success)return fail(res,400,'Invalid project ID.');
+  const access=await requireActiveProjectMember(projectId.data,req.userId);
+  if(access.error)return fail(res,access.error,access.message);
+  const limitRaw=Number(req.query.limit||120);
+  const limit=Number.isFinite(limitRaw)?Math.max(1,Math.min(200,Math.floor(limitRaw))):120;
+  const afterRaw=typeof req.query.after==='string'?req.query.after.trim():'';
+  const afterValid=afterRaw&&!Number.isNaN(Date.parse(afterRaw))?new Date(afterRaw).toISOString():null;
+
+  let query=supabase
+    .from('project_messages')
+    .select('id,project_id,sender_id,body,kind,created_at')
+    .eq('project_id',projectId.data)
+    .order('created_at',{ascending:true})
+    .limit(limit);
+  if(afterValid)query=query.gt('created_at',afterValid);
+
+  const {data,error}=await query;
+  if(error){
+    if(isMissingTableError(error)){
+      const rows=(memoryProjectMessages.get(projectId.data)||[])
+        .filter(m=>!afterValid||m.created_at>afterValid)
+        .slice(-limit);
+      const formatted=await formatProjectMessages(rows);
+      return res.json({messages:formatted,persisted:false,projectStatus:access.project.status});
+    }
+    throw error;
+  }
+  const formatted=await formatProjectMessages(data||[]);
+  res.json({messages:formatted,persisted:true,projectStatus:access.project.status});
+}));
+
+app.post('/api/projects/:id/messages',auth,rateLimit('project-chat',45,60*1000),asyncRoute(async(req,res)=>{
+  const projectId=z.string().uuid().safeParse(req.params.id);
+  if(!projectId.success)return fail(res,400,'Invalid project ID.');
+  const parsed=z.object({body:z.string().trim().min(1,'Write a message first.').max(2000,'Messages can be up to 2,000 characters.')}).safeParse(req.body);
+  if(!parsed.success)return fail(res,400,parsed.error.issues[0]?.message||'Write a message first.');
+  const access=await requireActiveProjectMember(projectId.data,req.userId,{requireActiveProject:true});
+  if(access.error)return fail(res,access.error,access.message);
+
+  const {data,error}=await supabase
+    .from('project_messages')
+    .insert({project_id:projectId.data,sender_id:req.userId,body:parsed.data.body,kind:'message'})
+    .select('id,project_id,sender_id,body,kind,created_at')
+    .single();
+  if(error){
+    if(isMissingTableError(error)){
+      const {data:prof}=await supabase.from('profiles').select('username').eq('id',req.userId).maybeSingle();
+      const entry=pushMemoryProjectMessage(projectId.data,{
+        id:crypto.randomUUID(),
+        project_id:projectId.data,
+        sender_id:req.userId,
+        senderName:prof?.username||'Member',
+        body:parsed.data.body,
+        kind:'message',
+        created_at:new Date().toISOString()
+      });
+      const [formatted]=await formatProjectMessages([entry]);
+      return res.status(201).json({message:formatted,persisted:false});
+    }
+    throw error;
+  }
+  const [formatted]=await formatProjectMessages([data]);
+  res.status(201).json({message:formatted,persisted:true});
+}));
+
+function tieBreak(a,b){
+  const an=(a.completed_projects||0)<3,bn=(b.completed_projects||0)<3;
+  if(an!==bn)return an?-1:1;
+  if(an&&bn)return (a.completed_projects||0)-(b.completed_projects||0)||Math.random()-.5;
+  return Number(b.rating)-Number(a.rating)||(b.completed_projects||0)-(a.completed_projects||0)||Math.random()-.5;
+}
+
+app.post('/api/projects/:id/resolve-join-vote',auth,asyncRoute(async(req,res)=>{
+  const projectId=z.string().uuid().safeParse(req.params.id);
+  if(!projectId.success)return fail(res,400,'Invalid project ID.');
+  const {data:members,error:me}=await supabase
+    .from('project_members')
+    .select('profile_id')
+    .eq('project_id',projectId.data)
+    .is('left_at',null);
+  if(me)throw me;
+  if(!members?.some(m=>m.profile_id===req.userId))return fail(res,403,'Only current project members can resolve votes.');
+  const {data:requests,error}=await supabase
+    .from('join_requests')
+    .select('id,candidate_id,candidate:profiles(id,username,rating,completed_projects),votes:join_votes(voter_id,approve)')
+    .eq('project_id',projectId.data)
+    .eq('status','voting');
+  if(error)throw error;
+  if(!requests?.length)return fail(res,404,'No candidates are waiting.');
+  const memberIds=members.map(m=>m.profile_id);
+  if(requests.some(r=>memberIds.some(id=>!r.votes.some(v=>v.voter_id===id))))return fail(res,409,'Every current member needs to vote on each waiting candidate.');
+  const ranked=requests.map(r=>({...r,yes:r.votes.filter(v=>v.approve).length,c:r.candidate}));
+  ranked.sort((a,b)=>b.yes-a.yes||tieBreak(a.c,b.c));
+  const winner=ranked[0];
+  if(winner.yes<=members.length/2)return fail(res,409,'No candidate has majority approval yet.');
+  await supabase.from('join_requests').update({status:'selected'}).eq('id',winner.id);
+  for(const r of ranked.slice(1))await supabase.from('join_requests').update({status:'not_selected'}).eq('id',r.id);
+  await supabase.from('project_members').upsert({project_id:projectId.data,profile_id:winner.candidate_id,left_at:null},{onConflict:'project_id,profile_id'});
+  const updatedTeam=await syncTeamSnapshot(projectId.data).catch(()=>null);
+  const [winnerProf]=await publicProfiles([winner.candidate_id]);
+  res.json({
+    selected:winnerProf?redactProfileForViewer(winnerProf,req.userId):{id:winner.candidate_id,username:winner.c?.username||'Member',rating:null,isNewcomer:true,ratingVisible:false,skills:[]},
+    team:redactTeamForViewer(updatedTeam,req.userId)
+  });
+}));
+
+app.post('/api/projects/:id/leave',auth,asyncRoute(async(req,res)=>{
+  const projectId=z.string().uuid().safeParse(req.params.id);
+  if(!projectId.success)return fail(res,400,'Invalid project ID.');
+  const {data:member,error}=await supabase
+    .from('project_members')
+    .select('profile_id,left_at')
+    .eq('project_id',projectId.data)
+    .eq('profile_id',req.userId)
+    .maybeSingle();
+  if(error)throw error;
+  if(!member||member.left_at)return fail(res,404,'Active project membership not found.');
+
+  const leftAt=await markMemberLeft(projectId.data,req.userId,'left');
+  await Promise.all([
+    removeMemberCloseVote(projectId.data,req.userId),
+    cleanupKickVotesForDepartedMember(projectId.data,req.userId)
+  ]);
+
+  const {data:leaver}=await supabase.from('profiles').select('username').eq('id',req.userId).maybeSingle();
+  const {data:stillIn}=await supabase
+    .from('project_members')
+    .select('profile_id')
+    .eq('project_id',projectId.data)
+    .is('left_at',null);
+  if(stillIn?.length){
+    await syncTeamSnapshot(projectId.data).catch(()=>{});
+    await postProjectSystemMessage(projectId.data,`${leaver?.username||'A member'} left the team. Team roles updated.`);
+  }
+
+  const reconciled=await reconcileGovernanceAfterDeparture(projectId.data);
+  await refreshRating(req.userId).catch(()=>{});
+  const [historyItem]=await buildProjectHistoryForUser(req.userId,[projectId.data]).catch(()=>[]);
+  res.json({
+    status:reconciled.status,
+    closed:reconciled.closed,
+    leftAt,
+    ratingsOpen:true,
+    project:historyItem||null
+  });
+}));
+
+async function handleFinishVote(req,res){
+  const projectId=z.string().uuid().safeParse(req.params.id);
+  if(!projectId.success)return fail(res,400,'Invalid project ID.');
+  const rawMode=req.body?.mode??req.body?.status;
+  const parsed=z.enum(['completed','dissolved','cancel']).safeParse(rawMode);
+  if(!parsed.success)return fail(res,400,'Choose completed, dissolved, or cancel.');
+
+  const access=await requireActiveProjectMember(projectId.data,req.userId,{requireActiveProject:true});
+  if(access.error)return fail(res,access.error,access.message);
+
+  const {data:members,error:me}=await supabase
+    .from('project_members')
+    .select('profile_id')
+    .eq('project_id',projectId.data)
+    .is('left_at',null);
+  if(me)throw me;
+  const activeIds=(members||[]).map(m=>m.profile_id);
+
+  const prevVotes=await getCloseVotesMap(projectId.data);
+  const prevMine=prevVotes[req.userId]||null;
+  await setCloseVote(projectId.data,req.userId,parsed.data);
+  const nextVotes=await getCloseVotesMap(projectId.data);
+  const closeVote=evaluateCloseVotes(nextVotes,activeIds);
+
+  const {data:voterProf}=await supabase.from('profiles').select('username').eq('id',req.userId).maybeSingle();
+  const voterName=voterProf?.username||'A teammate';
+
+  if(closeVote.closedMode){
+    const closed=await finalizeProjectClosure(projectId.data,closeVote.closedMode);
+    const [historyItem]=await buildProjectHistoryForUser(req.userId,[projectId.data]).catch(()=>[]);
+    return res.json({
+      closed:true,
+      status:closed.status,
+      completedAt:closed.completedAt,
+      closeVote,
+      ratingsOpen:true,
+      project:historyItem||null
+    });
+  }
+
+  if(parsed.data==='cancel'&&prevMine){
+    await postProjectSystemMessage(projectId.data,`${voterName} withdrew their vote to ${prevMine==='completed'?'finish':'dissolve'} the project.`);
+  }else if(parsed.data!=='cancel'&&prevMine!==parsed.data){
+    const count=parsed.data==='completed'?closeVote.completedCount:closeVote.dissolvedCount;
+    await postProjectSystemMessage(
+      projectId.data,
+      `${voterName} voted to ${parsed.data==='completed'?'finish the project':'dissolve the group'} (${count}/${closeVote.total} unanimous votes needed).`
+    );
+  }
+
+  res.json({
+    closed:false,
+    status:'active',
+    closeVote,
+    ratingsOpen:false
+  });
+}
+
+app.post('/api/projects/:id/finish-vote',auth,asyncRoute(handleFinishVote));
+app.post('/api/projects/:id/finish',auth,asyncRoute(handleFinishVote));
+
+app.post('/api/projects/:id/kick-votes',auth,asyncRoute(async(req,res)=>{
+  const projectId=z.string().uuid().safeParse(req.params.id);
+  if(!projectId.success)return fail(res,400,'Invalid project ID.');
+  const parsed=z.object({
+    targetId:z.string().uuid(),
+    reason:z.string().trim().max(300).optional().default('')
+  }).safeParse(req.body||{});
+  if(!parsed.success)return fail(res,400,'Choose a valid team member and keep the reason under 300 characters.');
+  if(parsed.data.targetId===req.userId)return fail(res,400,'You cannot start a removal vote against yourself. Use Leave project instead.');
+
+  const access=await requireActiveProjectMember(projectId.data,req.userId,{requireActiveProject:true});
+  if(access.error)return fail(res,access.error,access.message);
+
+  const {data:members,error:me}=await supabase
+    .from('project_members')
+    .select('profile_id')
+    .eq('project_id',projectId.data)
+    .is('left_at',null);
+  if(me)throw me;
+  const activeIds=(members||[]).map(m=>m.profile_id);
+  if(!activeIds.includes(parsed.data.targetId)){
+    return fail(res,404,'That person is not currently an active member of this team.');
+  }
+
+  const threshold=kickVoteThreshold(activeIds.length);
+  if(!threshold.possible){
+    return fail(
+      res,
+      409,
+      'A 3/5 majority removal vote requires at least 3 active team members. On a smaller team, you can leave anytime or vote to dissolve.'
+    );
+  }
+
+  const openProposals=await listActiveKickProposals(projectId.data);
+  if(openProposals.some(p=>p.target_id===parsed.data.targetId)){
+    return fail(res,409,'A removal vote for that member is already in progress.');
+  }
+
+  const created=await insertKickProposal(projectId.data,parsed.data.targetId,req.userId,parsed.data.reason);
+  const [profs]=await Promise.all([publicProfiles([req.userId,parsed.data.targetId])]);
+  const byId=new Map(profs.map(p=>[p.id,p]));
+  const initName=byId.get(req.userId)?.username||'A teammate';
+  const targetName=byId.get(parsed.data.targetId)?.username||'a member';
+  await postProjectSystemMessage(
+    projectId.data,
+    `${initName} started a 3/5 majority vote to remove ${targetName} (1/${threshold.needed} yes votes).`
+  );
+
+  const enrichedList=await enrichKickProposals(projectId.data,activeIds,req.userId);
+  const proposal=enrichedList.find(p=>p.id===created.id)||null;
+  res.status(201).json({
+    outcome:'pending',
+    proposal,
+    tally:proposal?.tally||evaluateKickTally(created.votesMap,activeIds,parsed.data.targetId)
+  });
+}));
+
+app.post('/api/projects/:id/kick-votes/:proposalId/vote',auth,asyncRoute(async(req,res)=>{
+  const projectId=z.string().uuid().safeParse(req.params.id);
+  const proposalId=z.string().uuid().safeParse(req.params.proposalId);
+  if(!projectId.success||!proposalId.success)return fail(res,400,'Invalid vote ID.');
+  const parsed=z.object({approve:z.boolean()}).safeParse(req.body||{});
+  if(!parsed.success)return fail(res,400,'Choose yes or no.');
+
+  const access=await requireActiveProjectMember(projectId.data,req.userId,{requireActiveProject:true});
+  if(access.error)return fail(res,access.error,access.message);
+
+  const openProposals=await listActiveKickProposals(projectId.data);
+  const proposal=openProposals.find(p=>p.id===proposalId.data);
+  if(!proposal)return fail(res,404,'Active removal vote not found.');
+  if(proposal.target_id===req.userId){
+    return fail(res,403,'You cannot vote on a removal proposal about yourself.');
+  }
+
+  const {data:members,error:me}=await supabase
+    .from('project_members')
+    .select('profile_id')
+    .eq('project_id',projectId.data)
+    .is('left_at',null);
+  if(me)throw me;
+  const activeIds=(members||[]).map(m=>m.profile_id);
+  if(!activeIds.includes(proposal.target_id)){
+    await resolveKickProposalStatus(projectId.data,proposal.id,'cancelled');
+    return fail(res,409,'That member has already left the team.');
+  }
+
+  await saveKickVote(projectId.data,proposal.id,req.userId,parsed.data.approve);
+  const refreshed=(await listActiveKickProposals(projectId.data)).find(p=>p.id===proposal.id);
+  const tally=evaluateKickTally(refreshed?.votesMap||{...proposal.votesMap,[req.userId]:parsed.data.approve},activeIds,proposal.target_id);
+  const [targetProf]=await publicProfiles([proposal.target_id]);
+  const targetName=targetProf?.username||'Member';
+
+  if(tally.outcome==='passed'){
+    await resolveKickProposalStatus(projectId.data,proposal.id,'passed');
+    await markMemberLeft(projectId.data,proposal.target_id,'kicked');
+    await Promise.all([
+      removeMemberCloseVote(projectId.data,proposal.target_id),
+      cleanupKickVotesForDepartedMember(projectId.data,proposal.target_id)
+    ]);
+    await postProjectSystemMessage(
+      projectId.data,
+      `${targetName} was removed from the team by a 3/5 majority vote (${tally.yes}/${tally.total} yes, ${tally.percent}%). Team roles updated.`
+    );
+    const updatedTeam=await syncTeamSnapshot(projectId.data).catch(()=>null);
+    await refreshRating(proposal.target_id).catch(()=>{});
+    const reconciled=await reconcileGovernanceAfterDeparture(projectId.data);
+    return res.json({
+      ok:true,
+      outcome:'passed',
+      kicked:targetProf?redactProfileForViewer(targetProf,req.userId):{id:proposal.target_id,username:targetName,rating:null,isNewcomer:true,ratingVisible:false,skills:[]},
+      team:redactTeamForViewer(updatedTeam,req.userId),
+      closed:reconciled.closed,
+      status:reconciled.status,
+      tally
+    });
+  }
+
+  if(tally.outcome==='rejected'){
+    await resolveKickProposalStatus(projectId.data,proposal.id,'rejected');
+    await postProjectSystemMessage(
+      projectId.data,
+      `Removal vote for ${targetName} closed (${tally.yes}/${tally.total} yes — did not reach ${tally.needed}/${tally.total} 3/5 majority).`
+    );
+    return res.json({
+      ok:true,
+      outcome:'rejected',
+      target:targetProf?redactProfileForViewer(targetProf,req.userId):{id:proposal.target_id,username:targetName,rating:null,isNewcomer:true,ratingVisible:false,skills:[]},
+      tally
+    });
+  }
+
+  if(tally.outcome==='impossible'){
+    await resolveKickProposalStatus(projectId.data,proposal.id,'cancelled');
+    return res.json({ok:true,outcome:'cancelled',tally});
+  }
+
+  res.json({ok:true,outcome:'pending',tally});
+}));
+
+app.delete('/api/projects/:id/kick-votes/:proposalId',auth,asyncRoute(async(req,res)=>{
+  const projectId=z.string().uuid().safeParse(req.params.id);
+  const proposalId=z.string().uuid().safeParse(req.params.proposalId);
+  if(!projectId.success||!proposalId.success)return fail(res,400,'Invalid proposal ID.');
+  const access=await requireActiveProjectMember(projectId.data,req.userId,{requireActiveProject:true});
+  if(access.error)return fail(res,access.error,access.message);
+  const openProposals=await listActiveKickProposals(projectId.data);
+  const proposal=openProposals.find(p=>p.id===proposalId.data);
+  if(!proposal)return fail(res,404,'Active removal vote not found.');
+  if(proposal.initiated_by!==req.userId){
+    return fail(res,403,'Only the member who started this removal vote can cancel it.');
+  }
+  await resolveKickProposalStatus(projectId.data,proposal.id,'cancelled');
+  const [targetProf,initProf]=await publicProfiles([proposal.target_id,req.userId]);
+  await postProjectSystemMessage(
+    projectId.data,
+    `${initProf?.username||'A teammate'} cancelled the removal vote for ${targetProf?.username||'a member'}.`
+  );
+  res.json({ok:true,id:proposal.id});
+}));
+
+app.post('/api/projects/:id/continue',auth,asyncRoute(async(req,res)=>{
+  const projectId=z.string().uuid().safeParse(req.params.id);
+  if(!projectId.success)return fail(res,400,'Invalid project ID.');
+  const parsed=z.object({
+    name:z.string().trim().min(1).max(120).default('Next project'),
+    idea:z.string().trim().max(500).default('')
+  }).safeParse(req.body||{});
+  if(!parsed.success)return fail(res,400,'Check the project name and idea fields.');
+  if(await currentProject(req.userId))return fail(res,409,'Finish or leave your current active project first.');
+  const {data:old,error}=await supabase
+    .from('projects')
+    .select('*,project_members(profile_id,left_at)')
+    .eq('id',projectId.data)
+    .in('status',['completed','dissolved'])
+    .maybeSingle();
+  if(error)throw error;
+  const finalMembers=(old?.project_members||[]).filter(x=>x.left_at===null);
+  if(!old||!finalMembers.some(x=>x.profile_id===req.userId)){
+    return fail(res,403,'Only members who stayed until the project closed can continue the group.');
+  }
+  // Only carry over final members who are currently free
+  const carryIds=[];
+  for(const m of finalMembers){
+    if(m.profile_id===req.userId||!(await currentProject(m.profile_id))){
+      carryIds.push(m.profile_id);
+    }
+  }
+  const {data:next,error:e}=await supabase
+    .from('projects')
+    .insert({name:parsed.data.name,idea:parsed.data.idea,created_by:req.userId})
+    .select()
+    .single();
+  if(e)throw e;
+  await supabase.from('project_members').insert(carryIds.map(pid=>({project_id:next.id,profile_id:pid})));
+  await syncTeamSnapshot(next.id).catch(()=>{});
+  res.status(201).json(next);
+}));
+
+app.post('/api/projects/:id/ratings',auth,asyncRoute(async(req,res)=>{
+  const projectId=z.string().uuid().safeParse(req.params.id);
+  if(!projectId.success)return fail(res,400,'Invalid project ID.');
+  const parsed=z.object({ratedId:z.string().uuid(),score:z.number().int().min(1).max(5)}).safeParse(req.body);
+  if(!parsed.success)return fail(res,400,'Choose a rating from 1 to 5.');
+  if(parsed.data.ratedId===req.userId)return fail(res,400,'You cannot rate yourself.');
+  const {data:p}=await supabase
+    .from('projects')
+    .select('id,status,completed_at')
+    .eq('id',projectId.data)
+    .maybeSingle();
+  if(!p)return fail(res,404,'Project not found.');
+  const members=await loadProjectMemberRows([projectId.data]);
+  const rater=members.find(m=>m.profile_id===req.userId);
+  const rated=members.find(m=>m.profile_id===parsed.data.ratedId);
+  if(!rater||!rated){
+    return fail(res,403,'Only members of this project can rate each other.');
+  }
+  const projectClosed=p.status==='completed'||p.status==='dissolved';
+  const raterLeft=rater.left_at!==null;
+  const ratedLeft=rated.left_at!==null;
+  if(!projectClosed&&!raterLeft&&!ratedLeft){
+    return fail(res,403,'You can rate a teammate once the project closes or after either of you leaves the project.');
+  }
+  const overlap=computeTenureOverlap(rater,rated,projectClosed?p.completed_at:null);
+  if(!overlap.overlaps){
+    return fail(res,403,'You can only rate teammates whose time on this project overlapped with yours.');
+  }
+  const {error}=await supabase
+    .from('project_ratings')
+    .upsert({project_id:projectId.data,rater_id:req.userId,rated_id:parsed.data.ratedId,score:parsed.data.score},{onConflict:'project_id,rater_id,rated_id'});
+  if(error)throw error;
+  await refreshRating(parsed.data.ratedId);
+  res.json({ok:true,overlap});
+}));
+
+app.post('/api/reports',auth,asyncRoute(async(req,res)=>{
+  const parsed=z.object({reportedId:z.string().uuid(),reason:z.string().trim().min(10).max(500)}).safeParse(req.body);
+  if(!parsed.success)return fail(res,400,'Add a short reason for your report.');
+  if(parsed.data.reportedId===req.userId)return fail(res,400,'You cannot report your own profile.');
+  const {error}=await supabase.from('reports').insert({reporter_id:req.userId,reported_id:parsed.data.reportedId,reason:parsed.data.reason});
+  if(error)throw error;
+  res.status(201).json({ok:true});
+}));
+
+const __dirname=path.dirname(fileURLToPath(import.meta.url));
+const clientDist=path.resolve(__dirname,'../client/dist');
+app.use(express.static(clientDist));
+app.get('*',(req,res,next)=>{
+  if(req.path.startsWith('/api'))return next();
+  res.sendFile(path.join(clientDist,'index.html'));
+});
+
+app.use((err,_req,res,_next)=>{
+  console.error(err?.message||'Unhandled server error');
+  res.status(500).json({error:'Something went wrong. Please try again.'});
+});
+
+const port=Number(process.env.PORT||3000);
+app.listen(port,'0.0.0.0',()=>console.log(`ProjectCrew listening on http://0.0.0.0:${port}`));

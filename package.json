@@ -4,11 +4,14 @@
   "version": "1.0.0",
   "workspaces": ["client", "server"],
   "scripts": {
-    "dev": "concurrently -k -n api,web \"npm:dev:api\" \"npm:dev:web\"",
+    "dev": "npm --workspace client run build && npm --workspace server run start",
+    "start": "npm --workspace server run start",
     "dev:api": "npm --workspace server run dev",
     "dev:web": "npm --workspace client run dev",
     "start:api": "npm --workspace server start",
-    "build": "npm --workspace client run build"
+    "build": "npm --workspace client run build",
+    "seed:test": "node server/seed-test-accounts.js",
+    "seed:cleanup": "node server/seed-test-accounts.js --cleanup"
   },
   "devDependencies": { "concurrently": "^9.1.0" }
 }

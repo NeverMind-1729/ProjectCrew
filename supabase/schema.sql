@@ -5,10 +5,10 @@ create table if not exists public.profiles (
   id uuid primary key default gen_random_uuid(),
   username text not null,
   username_key text generated always as (lower(trim(username))) stored unique,
-  password_hash text not null,
+  password_hash text not null default 'supabase-auth',
   about text not null default '',
   profile_complete boolean not null default false,
-  rating numeric(3,2) not null default 4.20,
+  rating numeric(3,2) not null default 0.00,
   completed_projects integer not null default 0,
   created_at timestamptz not null default now()
 );
@@ -17,14 +17,18 @@ create table if not exists public.skills (
   id uuid primary key default gen_random_uuid(),
   profile_id uuid not null references public.profiles(id) on delete cascade,
   role text not null,
-  specializations text[] not null default '{}',
+  self_rating integer not null default 3 check (self_rating between 1 and 5),
   unique(profile_id, role)
 );
 create table if not exists public.requirements (
   id uuid primary key default gen_random_uuid(),
   profile_id uuid not null references public.profiles(id) on delete cascade,
   role text not null,
-  specializations text[] not null default '{}',
+  kind text not null default 'required' check (kind in ('required','optional','prohibited')),
+  min_rating integer check (
+    (kind = 'prohibited' and min_rating is null) or
+    (kind in ('required','optional') and min_rating between 1 and 5)
+  ),
   unique(profile_id, role)
 );
 
@@ -34,6 +38,10 @@ create table if not exists public.projects (
   idea text not null default '',
   status text not null default 'active' check (status in ('active','completed','dissolved')),
   created_by uuid not null references public.profiles(id),
+  offered_roles jsonb not null default '[]'::jsonb,
+  required_roles jsonb not null default '[]'::jsonb,
+  optional_roles jsonb not null default '[]'::jsonb,
+  prohibited_roles jsonb not null default '[]'::jsonb,
   created_at timestamptz not null default now(),
   completed_at timestamptz
 );
@@ -42,6 +50,7 @@ create table if not exists public.project_members (
   profile_id uuid not null references public.profiles(id) on delete cascade,
   joined_at timestamptz not null default now(),
   left_at timestamptz,
+  left_reason text check (left_reason in ('left','kicked')),
   primary key(project_id, profile_id)
 );
 create index if not exists project_members_active_profile on public.project_members(profile_id) where left_at is null;
@@ -76,6 +85,45 @@ create table if not exists public.join_votes (
   primary key(request_id,voter_id)
 );
 
+create table if not exists public.project_messages (
+  id uuid primary key default gen_random_uuid(),
+  project_id uuid not null references public.projects(id) on delete cascade,
+  sender_id uuid references public.profiles(id) on delete set null,
+  body text not null check (char_length(trim(body)) between 1 and 2000),
+  kind text not null default 'message' check (kind in ('message','system')),
+  created_at timestamptz not null default now()
+);
+create index if not exists project_messages_project_created on public.project_messages(project_id,created_at asc);
+
+create table if not exists public.project_close_votes (
+  project_id uuid not null references public.projects(id) on delete cascade,
+  voter_id uuid not null references public.profiles(id) on delete cascade,
+  mode text not null check (mode in ('completed','dissolved')),
+  created_at timestamptz not null default now(),
+  primary key(project_id,voter_id)
+);
+
+create table if not exists public.project_kick_proposals (
+  id uuid primary key default gen_random_uuid(),
+  project_id uuid not null references public.projects(id) on delete cascade,
+  target_id uuid not null references public.profiles(id) on delete cascade,
+  initiated_by uuid not null references public.profiles(id) on delete cascade,
+  reason text not null default '',
+  status text not null default 'voting' check (status in ('voting','passed','rejected','cancelled')),
+  created_at timestamptz not null default now(),
+  resolved_at timestamptz,
+  check(target_id <> initiated_by)
+);
+create index if not exists project_kick_proposals_project_status on public.project_kick_proposals(project_id,status);
+
+create table if not exists public.project_kick_votes (
+  proposal_id uuid not null references public.project_kick_proposals(id) on delete cascade,
+  voter_id uuid not null references public.profiles(id) on delete cascade,
+  approve boolean not null,
+  created_at timestamptz not null default now(),
+  primary key(proposal_id,voter_id)
+);
+
 create table if not exists public.project_ratings (
   id uuid primary key default gen_random_uuid(),
   project_id uuid not null references public.projects(id) on delete cascade,
@@ -107,21 +155,33 @@ alter table public.project_members enable row level security;
 alter table public.invites enable row level security;
 alter table public.join_requests enable row level security;
 alter table public.join_votes enable row level security;
+alter table public.project_messages enable row level security;
+alter table public.project_close_votes enable row level security;
+alter table public.project_kick_proposals enable row level security;
+alter table public.project_kick_votes enable row level security;
 alter table public.project_ratings enable row level security;
 alter table public.reports enable row level security;
 
--- Keep a 4.2 baseline until three project participations have ended; then average each ended project's teammate scores.
+-- Initial rating is the average of self-assessed skill ratings until teammate ratings have been received from 3 distinct projects; then average each rated project's teammate scores.
 create or replace function public.refresh_profile_rating(target uuid)
 returns void language plpgsql security definer set search_path=public as $$
-declare n integer; avg_score numeric;
+declare n integer; rated_n integer; avg_score numeric; skill_avg numeric;
 begin
-  with project_averages as (
-    select p.id, avg(r.score)::numeric as project_rating
-    from public.projects p
-    join public.project_members pm on pm.project_id=p.id and pm.profile_id=target
-    left join public.project_ratings r on r.project_id=p.id and r.rated_id=target
-    where p.status in ('completed','dissolved') or pm.left_at is not null
-    group by p.id
-  ) select count(*), avg(project_rating) into n,avg_score from project_averages;
-  update public.profiles set completed_projects=n, rating=case when n >= 3 and avg_score is not null then round(avg_score,2) else 4.20 end where id=target;
+  select avg(self_rating)::numeric into skill_avg from public.skills where profile_id=target;
+  select count(distinct p.id) into n
+  from public.projects p
+  join public.project_members pm on pm.project_id=p.id and pm.profile_id=target
+  where p.status in ('completed','dissolved') or pm.left_at is not null;
+
+  with rated_projects as (
+    select r.project_id, avg(r.score)::numeric as project_rating
+    from public.project_ratings r
+    where r.rated_id=target
+    group by r.project_id
+  ) select count(*), avg(project_rating) into rated_n, avg_score from rated_projects;
+
+  update public.profiles
+  set completed_projects=coalesce(n, 0),
+      rating=round(coalesce(case when coalesce(rated_n, 0) >= 3 and avg_score is not null then avg_score else skill_avg end, 0), 2)
+  where id=target;
 end $$;
