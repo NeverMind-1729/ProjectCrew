@@ -32,17 +32,18 @@ Keep the Supabase service-role key and JWT secret in `server/.env` only. Never a
 - Active project members are excluded from suggestions and search. Members can leave a project at any time; the remaining group can continue. A project can be completed or dissolved, rated, and continued with the same group as a new project.
 - Unlimited team size. Existing members vote on join requests. When all members have voted, the server selects by vote count; ties use newcomer status, fewer projects for newcomers, rating, completed-project count, then a random choice. A candidate must receive majority approval.
 - Click a username/avatar to view rating and completed-project count. Profile reports are supported by the API and demo UI.
+- Profile picture upload (JPEG, PNG, or WEBP up to 2 MB stored in the private `avatars` Supabase Storage bucket at `avatars/{userId}`) with 3-tier server-enforced visibility (`public` Open to All, `team_only` Only Team Members, `selected_people` Only Selected People via `avatar_allowed_viewers`), signed URLs, and automatic initials fallback whenever `avatar_url` is `null`.
 
 ## Main files
 
-- `client/src/App.jsx` — React screens, local demo data, matching display, invites, project lifecycle, and ratings.
+- `client/src/App.jsx` — React screens, local demo data, matching display, invites, project lifecycle, ratings, and profile picture / visibility controls.
 - `client/src/styles.css` — layout and responsive styles.
-- `client/src/api.js` — authenticated API helper.
-- `server/src.js` — Express API, JWT verification, Argon2id, matching rules, voting, and rating updates.
-- `supabase/schema.sql` — tables, constraints, RLS, and rating refresh function.
+- `client/src/api.js` — authenticated API helper (supports JSON and `FormData` uploads).
+- `server/src.js` — Express API, auth verification, matching rules, voting, rating updates, and `POST /api/profile/avatar` + visibility enforcement (`getVisibleAvatar`).
+- `supabase/schema.sql` — tables (`profiles`, `avatar_allowed_viewers`, projects, invites, votes), constraints, RLS, and rating refresh function.
 - `.env.example` — server configuration template.
 
 ## Important prototype limits
 
-Demo profiles, ratings, votes, and chats are sample data. The demo chat is stored in browser local storage and is **not end-to-end encrypted**. The API starter does not yet implement chat transport or end-to-end key management; do not use it for private conversations. Use a reviewed E2E design before enabling real chat. The SQL/API starter also needs production security review, atomic transactions for simultaneous votes/invites, abuse controls, account recovery, and moderation workflows before public deployment.
+Demo profiles, ratings, votes, and chats are sample data. The demo chat is stored in browser local storage and is **not end-to-end encrypted**. The API starter does not yet implement end-to-end key management; do not use it for private conversations. Use a reviewed E2E design before enabling real private chat. The SQL/API starter also needs production security review, atomic transactions for simultaneous votes/invites, abuse controls, account recovery, and moderation workflows before public deployment.
 

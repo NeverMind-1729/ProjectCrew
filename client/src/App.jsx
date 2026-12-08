@@ -22,6 +22,14 @@ const SKILL_LEVELS={
  5:'Expert'
 };
 
+const AVATAR_MAX_BYTES=2*1024*1024;
+const AVATAR_ACCEPT_TYPES=['image/jpeg','image/png','image/webp'];
+const AVATAR_VISIBILITY_OPTIONS=[
+ {value:'public',label:'Open to All',hint:'Anyone on ProjectCrew can see your profile picture.'},
+ {value:'team_only',label:'Only Team Members',hint:'Only people on your current active project team can see it.'},
+ {value:'selected_people',label:'Only Selected People',hint:'Only the people you select below (and you) can see it.'}
+];
+
 const clampStars=(value,fallback)=>{
  const n=Math.round(Number(value));
  return Number.isFinite(n)&&n>=1&&n<=5?n:fallback;
@@ -70,6 +78,10 @@ const normalizeProhibited=list=>Array.isArray(list)
 const normalizePerson=p=>p
  ? {
     ...p,
+    avatar_url:p.avatar_url||null,
+    avatar_visibility:['public','team_only','selected_people'].includes(p.avatar_visibility)?p.avatar_visibility:'public',
+    allowedViewerIds:Array.isArray(p.allowedViewerIds)?p.allowedViewerIds:[],
+    allowedViewers:Array.isArray(p.allowedViewers)?p.allowedViewers:[],
     skills:normalizeSkills(p.skills),
     requirements:normalizeRequirements(p.requirements),
     optionalRequirements:normalizeRequirements(p.optionalRequirements),
@@ -225,7 +237,384 @@ const activeProject=(u,projects)=>projects.find(p=>p.status==='active'&&p.member
 const byRating=(a,b)=>numericRating(b)-numericRating(a)||(b.completedProjects||0)-(a.completedProjects||0);
 const persist=(key,value)=>localStorage.setItem(key,JSON.stringify(value));
 const load=(key,fallback)=>{try{return JSON.parse(localStorage.getItem(key))??fallback}catch{return fallback}};
-const demoUser=()=>({id:'demo-user',username:'JordanD',about:'',rating:0,completedProjects:0,ratedProjectsCount:0,isNewcomer:true,ratingVisible:false,skills:[],requirements:[],optionalRequirements:[],prohibitedRoles:[],profileComplete:false});
+const demoUser=()=>({id:'demo-user',username:'JordanD',about:'',avatar_url:null,avatar_visibility:'public',allowedViewerIds:[],allowedViewers:[],rating:0,completedProjects:0,ratedProjectsCount:0,isNewcomer:true,ratingVisible:false,skills:[],requirements:[],optionalRequirements:[],prohibitedRoles:[],profileComplete:false});
+
+function UserAvatar({person,name,avatarUrl,className='person-avatar',alt}){
+ const url=avatarUrl!==undefined?avatarUrl:(person?.avatar_url||null);
+ const displayName=name||person?.username||'Member';
+ const initials=(displayName.trim().slice(0,2)||'M').toUpperCase();
+ const [imgFailed,setImgFailed]=useState(false);
+ useEffect(()=>{setImgFailed(false);},[url]);
+ if(url&&!imgFailed){
+  return (
+   <span className={`${className} has-avatar-img`}>
+    <img
+     className="avatar-img"
+     src={url}
+     alt={alt||`${displayName}'s profile picture`}
+     onError={()=>setImgFailed(true)}
+    />
+   </span>
+  );
+ }
+ return <span className={className}>{initials}</span>;
+}
+
+function readFileAsDataUrl(file){
+ return new Promise((resolve,reject)=>{
+  const reader=new FileReader();
+  reader.onload=()=>resolve(String(reader.result||''));
+  reader.onerror=()=>reject(new Error('Could not read the selected image file.'));
+  reader.readAsDataURL(file);
+ });
+}
+
+function AvatarSettingsCard({user,token,demoCandidates=[],onUpdated,notify}){
+ const [visibility,setVisibility]=useState(user?.avatar_visibility||'public');
+ const [selectedViewers,setSelectedViewers]=useState(()=>{
+  if(Array.isArray(user?.allowedViewers)&&user.allowedViewers.length)return user.allowedViewers;
+  const idSet=new Set(user?.allowedViewerIds||[]);
+  return demoCandidates.filter(c=>idSet.has(c.id));
+ });
+ const [selectedFile,setSelectedFile]=useState(null);
+ const [previewUrl,setPreviewUrl]=useState(null);
+ const [fileError,setFileError]=useState('');
+ const [viewerQuery,setViewerQuery]=useState('');
+ const [candidates,setCandidates]=useState([]);
+ const [candidatesLoading,setCandidatesLoading]=useState(false);
+ const [saving,setSaving]=useState(false);
+ const [removing,setRemoving]=useState(false);
+ const fileInputRef=useRef(null);
+
+ useEffect(()=>{
+  setVisibility(['public','team_only','selected_people'].includes(user?.avatar_visibility)?user.avatar_visibility:'public');
+  if(Array.isArray(user?.allowedViewers)&&user.allowedViewers.length){
+   setSelectedViewers(user.allowedViewers);
+  }else if(Array.isArray(user?.allowedViewerIds)&&user.allowedViewerIds.length){
+   const idSet=new Set(user.allowedViewerIds);
+   setSelectedViewers(demoCandidates.filter(c=>idSet.has(c.id)));
+  }else{
+   setSelectedViewers([]);
+  }
+ },[user?.id,user?.avatar_visibility,user?.allowedViewerIds,user?.allowedViewers]);
+
+ useEffect(()=>{
+  return ()=>{
+   if(previewUrl)URL.revokeObjectURL(previewUrl);
+  };
+ },[previewUrl]);
+
+ useEffect(()=>{
+  if(visibility!=='selected_people')return;
+  if(!token){
+   const q=viewerQuery.trim().toLowerCase();
+   const list=demoCandidates.filter(c=>!q||c.username.toLowerCase().includes(q));
+   setCandidates(list);
+   setCandidatesLoading(false);
+   return;
+  }
+  let cancelled=false;
+  const delay=viewerQuery.trim()?180:0;
+  const timer=setTimeout(async()=>{
+   setCandidatesLoading(true);
+   try{
+    const qs=viewerQuery.trim()?`?q=${encodeURIComponent(viewerQuery.trim())}`:'';
+    const rows=await api(`/profile/avatar-viewer-candidates${qs}`,{token});
+    if(!cancelled)setCandidates(Array.isArray(rows)?rows:[]);
+   }catch{
+    if(!cancelled)setCandidates([]);
+   }finally{
+    if(!cancelled)setCandidatesLoading(false);
+   }
+  },delay);
+  return ()=>{
+   cancelled=true;
+   clearTimeout(timer);
+  };
+ },[visibility,viewerQuery,token,demoCandidates]);
+
+ const clearPendingFile=()=>{
+  if(previewUrl)URL.revokeObjectURL(previewUrl);
+  setPreviewUrl(null);
+  setSelectedFile(null);
+  setFileError('');
+  if(fileInputRef.current)fileInputRef.current.value='';
+ };
+
+ const handleFilePick=e=>{
+  const file=e.target.files?.[0]||null;
+  setFileError('');
+  if(!file)return;
+  const lowerName=String(file.name||'').toLowerCase();
+  const validExt=/\.(jpe?g|png|webp)$/i.test(lowerName);
+  const validMime=AVATAR_ACCEPT_TYPES.includes(file.type)||(!file.type&&validExt);
+  if(!validMime){
+   setFileError('Please select a JPEG, PNG, or WEBP image.');
+   if(fileInputRef.current)fileInputRef.current.value='';
+   return;
+  }
+  if(file.size>AVATAR_MAX_BYTES){
+   setFileError('Profile picture must be 2 MB or smaller.');
+   if(fileInputRef.current)fileInputRef.current.value='';
+   return;
+  }
+  if(previewUrl)URL.revokeObjectURL(previewUrl);
+  setSelectedFile(file);
+  setPreviewUrl(URL.createObjectURL(file));
+ };
+
+ const selectedIdSet=useMemo(()=>new Set(selectedViewers.map(v=>v.id)),[selectedViewers]);
+
+ const toggleViewer=candidate=>{
+  if(!candidate?.id||candidate.id===user?.id)return;
+  setSelectedViewers(prev=>{
+   if(prev.some(v=>v.id===candidate.id)){
+    return prev.filter(v=>v.id!==candidate.id);
+   }
+   return [...prev,{id:candidate.id,username:candidate.username,avatar_url:candidate.avatar_url||null}];
+  });
+ };
+
+ const handleSave=async()=>{
+  if(saving||removing||fileError)return;
+  setSaving(true);
+  try{
+   if(token){
+    const formData=new FormData();
+    if(selectedFile)formData.append('avatar',selectedFile);
+    formData.append('visibility',visibility);
+    formData.append('allowedViewerIds',JSON.stringify(visibility==='selected_people'?selectedViewers.map(v=>v.id):[]));
+    const updated=await api('/profile/avatar',{method:'POST',token,body:formData});
+    clearPendingFile();
+    onUpdated(updated);
+    notify('Profile picture and visibility settings saved.');
+    return;
+   }
+   let nextAvatarUrl=user?.avatar_url||null;
+   if(selectedFile){
+    nextAvatarUrl=await readFileAsDataUrl(selectedFile);
+   }
+   const nextViewers=visibility==='selected_people'?selectedViewers:[];
+   clearPendingFile();
+   onUpdated({
+    ...user,
+    avatar_url:nextAvatarUrl,
+    avatar_visibility:visibility,
+    allowedViewerIds:nextViewers.map(v=>v.id),
+    allowedViewers:nextViewers
+   });
+   notify('Profile picture and visibility settings saved.');
+  }catch(err){
+   notify(err.message||'Could not update profile picture settings.');
+  }finally{
+   setSaving(false);
+  }
+ };
+
+ const handleRemove=async()=>{
+  if(removing||saving)return;
+  if(!user?.avatar_url){
+   clearPendingFile();
+   return;
+  }
+  setRemoving(true);
+  try{
+   if(token){
+    const updated=await api('/profile/avatar',{method:'DELETE',token});
+    clearPendingFile();
+    onUpdated(updated);
+    notify('Profile picture removed.');
+    return;
+   }
+   clearPendingFile();
+   onUpdated({
+    ...user,
+    avatar_url:null,
+    allowedViewerIds:[],
+    allowedViewers:[]
+   });
+   notify('Profile picture removed.');
+  }catch(err){
+   notify(err.message||'Could not remove profile picture.');
+  }finally{
+   setRemoving(false);
+  }
+ };
+
+ const shownPreviewUrl=previewUrl||(user?.avatar_url||null);
+ const savedIdsKey=[...(user?.allowedViewerIds||[])].sort().join(',');
+ const draftIdsKey=(visibility==='selected_people'?selectedViewers.map(v=>v.id):[]).sort().join(',');
+ const hasChanges=Boolean(selectedFile)||visibility!==(user?.avatar_visibility||'public')||savedIdsKey!==draftIdsKey;
+
+ return (
+  <section className="panel profile-view avatar-settings-card">
+   <div className="avatar-settings-head">
+    <div>
+     <h2>Profile picture & visibility</h2>
+     <p className="tiny-muted">Upload a JPEG, PNG, or WEBP image (max 2 MB) and choose who can view it.</p>
+    </div>
+    {hasChanges&&<span className="tag need">Unsaved changes</span>}
+   </div>
+
+   <div className="avatar-preview-row">
+    <UserAvatar
+     person={user}
+     avatarUrl={shownPreviewUrl}
+     className="avatar avatar-preview-circle"
+    />
+    <div className="avatar-upload-meta">
+     <div className="avatar-upload-actions">
+      <input
+       ref={fileInputRef}
+       type="file"
+       accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+       className="sr-only-input"
+       aria-label="Choose profile picture image"
+       onChange={handleFilePick}
+      />
+      <button
+       type="button"
+       className="button light small"
+       disabled={saving||removing}
+       onClick={()=>fileInputRef.current?.click()}
+      >
+       {shownPreviewUrl?'Change photo':'Upload photo'}
+      </button>
+      {selectedFile&&(
+       <button type="button" className="textbtn" onClick={clearPendingFile}>Cancel selection</button>
+      )}
+      {user?.avatar_url&&!selectedFile&&(
+       <button
+        type="button"
+        className="button ghost small"
+        disabled={saving||removing}
+        onClick={handleRemove}
+       >
+        {removing?'Removing...':'Remove photo'}
+       </button>
+      )}
+     </div>
+     <small className="tiny-muted">
+      {selectedFile
+       ? `Ready to upload: ${selectedFile.name} (${Math.max(1,Math.round(selectedFile.size/1024))} KB)`
+       : user?.avatar_url
+        ? 'Live picture active. If hidden from someone, they see your initials instead.'
+        : 'No photo uploaded yet — your initials are shown.'}
+     </small>
+     {fileError&&<div className="avatar-error-text" role="alert">{fileError}</div>}
+    </div>
+   </div>
+
+   <div className="visibility-block">
+    <h3>Who can see your profile picture?</h3>
+    <div className="visibility-grid" role="radiogroup" aria-label="Profile picture visibility">
+     {AVATAR_VISIBILITY_OPTIONS.map(opt=>{
+      const active=visibility===opt.value;
+      return (
+       <button
+        key={opt.value}
+        type="button"
+        role="radio"
+        aria-checked={active}
+        className={active?'visibility-option active':'visibility-option'}
+        onClick={()=>setVisibility(opt.value)}
+       >
+        <span className="visibility-option-top">
+         <b>{opt.label}</b>
+         <span className={active?'vis-dot active':'vis-dot'} aria-hidden="true"/>
+        </span>
+        <small>{opt.hint}</small>
+       </button>
+      );
+     })}
+    </div>
+   </div>
+
+   {visibility==='selected_people'&&(
+    <div className="viewer-picker-box">
+     <div className="viewer-picker-head">
+      <div>
+       <h4>Allowed viewers ({selectedViewers.length})</h4>
+       <p className="tiny-muted">Search and select specific members who can view your profile picture.</p>
+      </div>
+     </div>
+     {selectedViewers.length>0&&(
+      <div className="viewer-selected-chips" aria-label="Selected viewers">
+       {selectedViewers.map(v=>(
+        <span className="viewer-chip" key={v.id}>
+         <UserAvatar person={v} className="mini-chip-avatar"/>
+         <span>{v.username}</span>
+         <button
+          type="button"
+          className="viewer-chip-remove"
+          aria-label={`Remove ${v.username}`}
+          onClick={()=>toggleViewer(v)}
+         >
+          ×
+         </button>
+        </span>
+       ))}
+      </div>
+     )}
+     <div className="search-input-box viewer-search-box">
+      <svg className="role-search-icon" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
+       <circle cx="11" cy="11" r="7.5" fill="none" stroke="currentColor" strokeWidth="2"/>
+       <path d="M20 20l-3.8-3.8" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>
+      </svg>
+      <input
+       type="text"
+       className="search-text-input"
+       aria-label="Search users to allow avatar access"
+       placeholder="Search users by username..."
+       value={viewerQuery}
+       onChange={e=>setViewerQuery(e.target.value)}
+      />
+      {viewerQuery&&(
+       <button type="button" className="role-search-clear" aria-label="Clear viewer search" onClick={()=>setViewerQuery('')}>×</button>
+      )}
+     </div>
+     <div className="viewer-candidate-list">
+      {candidatesLoading?(
+       <div className="tiny-muted compose-empty">Searching users...</div>
+      ):candidates.length?(
+       candidates.map(c=>{
+        const checked=selectedIdSet.has(c.id);
+        return (
+         <button
+          key={c.id}
+          type="button"
+          className={checked?'viewer-candidate-row selected':'viewer-candidate-row'}
+          onClick={()=>toggleViewer(c)}
+         >
+          <UserAvatar person={c} className="person-avatar vote-avatar"/>
+          <span className="compose-member-copy">
+           <b>{c.username}</b>
+           <small>{c.completedProjects||0} {(c.completedProjects||0)===1?'project':'projects'}</small>
+          </span>
+          <span className={checked?'tag need':'tag'}>{checked?'Selected':'Select'}</span>
+         </button>
+        );
+       })
+      ):(
+       <div className="tiny-muted compose-empty">No matching users found.</div>
+      )}
+     </div>
+    </div>
+   )}
+
+   <div className="avatar-settings-foot">
+    <button
+     type="button"
+     className="button"
+     disabled={saving||removing||Boolean(fileError)||(!hasChanges&&!selectedFile)}
+     onClick={handleSave}
+    >
+     {saving?'Saving...':'Save picture & visibility'}
+    </button>
+   </div>
+  </section>
+ );
+}
 
 function StarIcon({filled,size=18}){
  return (
@@ -696,7 +1085,7 @@ function PersonCard({
  return (
   <article className="person-card polished-card">
    <button type="button" className="person-main" onClick={()=>onOpen(person)}>
-    <span className="person-avatar">{person.username.slice(0,2).toUpperCase()}</span>
+    <UserAvatar person={person} className="person-avatar"/>
     <span className="person-copy">
      <span className="person-name-row">
       <strong>{person.username}</strong>
@@ -993,7 +1382,7 @@ function TeamCard({team,onOpenTeam,onOpenMember,onRequestJoin,onWithdrawJoin,bus
     <div className="team-member-chips">
      {(team.members||[]).map(m=>(
       <button type="button" className="mini-member-chip" key={m.id} onClick={()=>onOpenMember(m)}>
-       <i>{(m.username||'M').slice(0,2).toUpperCase()}</i>
+       <UserAvatar person={m} className="mini-chip-avatar"/>
        <span>{m.username}</span>
        {isNewcomerProfile(m)&&<em className="mini-newcomer-dot" title="Newcomer">New</em>}
       </button>
@@ -1705,6 +2094,39 @@ export default function App(){
   setView('auth');
  };
 
+ const applyAvatarUpdate=updatedRaw=>{
+  const updated=normalizePerson(updatedRaw);
+  if(!updated)return;
+  setUser(updated);
+  setPeople(prev=>[...prev.filter(p=>p.id!==updated.id),updated]);
+  setProjects(prev=>prev.map(p=>{
+   const hasMember=p.members?.some(m=>m.id===updated.id)||p.allMembers?.some(m=>m.id===updated.id);
+   if(!hasMember)return p;
+   const nextMembers=(p.members||[]).map(m=>m.id===updated.id?{...m,avatar_url:updated.avatar_url}:m);
+   const nextAllMembers=(p.allMembers||[]).map(m=>m.id===updated.id?{...m,avatar_url:updated.avatar_url}:m);
+   return {
+    ...p,
+    members:nextMembers,
+    allMembers:nextAllMembers.length?nextAllMembers:p.allMembers,
+    teamProfile:computeTeamProfile(nextMembers)
+   };
+  }));
+  setThreads(prev=>prev.map(t=>({
+   ...t,
+   members:(t.members||[]).map(m=>m.id===updated.id?{...m,avatar_url:updated.avatar_url}:m)
+  })));
+  setProjectMessagesById(prev=>{
+   const next={};
+   for(const [pid,msgs] of Object.entries(prev)){
+    next[pid]=(msgs||[]).map(msg=>msg.senderId===updated.id?{...msg,senderAvatarUrl:updated.avatar_url,avatar_url:updated.avatar_url}:msg);
+   }
+   return next;
+  });
+  if(token&&project?.id){
+   loadCurrentProject(token);
+  }
+ };
+
  const saveProfile=async()=>{
   const skills=normalizeOwnSkills(draft.skills);
   const prohibitedRoles=normalizeProhibited(draft.prohibitedRoles);
@@ -2209,6 +2631,7 @@ export default function App(){
    id:m.id||`demo-${idx}`,
    senderId:m.senderId||(m.from===user?.username?user?.id:null),
    senderName:m.senderName||m.from||'Member',
+   senderAvatarUrl:m.senderAvatarUrl||m.avatar_url||null,
    body:m.body??m.text??'',
    kind:m.kind||(m.from==='ProjectCrew'?'system':'message'),
    createdAt:m.createdAt||null
@@ -2262,6 +2685,7 @@ export default function App(){
    projectId:project.id,
    senderId:user.id,
    senderName:user.username,
+   senderAvatarUrl:user.avatar_url||null,
    from:user.username,
    body,
    text:body,
@@ -2938,6 +3362,18 @@ export default function App(){
   [project]
  );
 
+ const demoAvatarViewerPool=useMemo(()=>{
+  const byId=new Map();
+  const addCandidate=p=>{
+   if(!p?.id||p.id===user?.id||byId.has(p.id))return;
+   byId.set(p.id,{id:p.id,username:p.username||'Member',avatar_url:p.avatar_url||null,completedProjects:p.completedProjects||0});
+  };
+  people.forEach(addCandidate);
+  SEED_TEAMS.forEach(t=>(t.members||[]).forEach(addCandidate));
+  projects.forEach(p=>(p.members||[]).forEach(addCandidate));
+  return [...byId.values()].sort((a,b)=>a.username.localeCompare(b.username));
+ },[people,projects,user?.id]);
+
  const draftSkillAvg=averageSkillRating(draft.skills);
  const activeInviteList=useMemo(()=>{
   const base=inviteTab==='received'?receivedInvites:sentInvites;
@@ -3055,7 +3491,9 @@ export default function App(){
      ))}
     </nav>
     <div className="sidebar-user">
-     <button className="avatar" onClick={()=>user.profileComplete&&setView('profile')}>{user.username.slice(0,2).toUpperCase()}</button>
+     <button type="button" className="avatar-btn" title="Open your profile" onClick={()=>user.profileComplete&&setView('profile')}>
+      <UserAvatar person={user} className="avatar"/>
+     </button>
      <div>
       <strong>{user.username}</strong>
       <small>
@@ -3488,7 +3926,7 @@ export default function App(){
              disabled={!otherProfile}
              onClick={()=>otherProfile&&openProfile(otherProfile)}
             >
-             <span className="person-avatar">{(otherName||'M').slice(0,2).toUpperCase()}</span>
+             <UserAvatar person={otherProfile} name={otherName||'Member'} className="person-avatar"/>
              <span>
               <span className="invite-person-name">
                <b>{otherName||'Member'}</b>
@@ -3852,7 +4290,7 @@ export default function App(){
             <div className="vote-card kick-card" key={kp.id}>
              <div className="vote-card-top">
               <div className="join-person">
-               <span className="person-avatar vote-avatar">{(kp.targetProfile?.username||'M').slice(0,2).toUpperCase()}</span>
+               <UserAvatar person={kp.targetProfile} name={kp.targetProfile?.username||'Member'} className="person-avatar vote-avatar"/>
                <span className="member-row-copy">
                 <b>Remove {kp.targetProfile?.username||'Member'}{isTarget?' (you)':''}</b>
                 <small>Proposed by {kp.initiatorName} · {kp.createdAt?formatChatTime(kp.createdAt):'just now'}</small>
@@ -3952,7 +4390,7 @@ export default function App(){
           return (
            <div className="member-row-wrap" key={m.id}>
             <button type="button" className="member-row" onClick={()=>openProfile(m)}>
-             <span className="person-avatar">{m.username.slice(0,2).toUpperCase()}</span>
+             <UserAvatar person={m} className="person-avatar"/>
              <span className="member-row-copy">
               <b className="person-name-row">
                {m.username}{m.id===user.id?' (you)':''}
@@ -4052,7 +4490,7 @@ export default function App(){
               <div className="join-candidate vote-card" key={j.id}>
                <div className="vote-card-top">
                 <button type="button" className="join-person" onClick={()=>openProfile(j.person)}>
-                 <span className="person-avatar vote-avatar">{(j.person.username||'M').slice(0,2).toUpperCase()}</span>
+                 <UserAvatar person={j.person} className="person-avatar vote-avatar"/>
                  <span className="member-row-copy">
                   <b className="person-name-row">{j.person.username} {candNewcomer&&<NewcomerBadge/>}</b>
                   <small>{candNewcomer?'Newcomer':`★ ${candPublicRating}`}  |  {j.person.completedProjects||0} projects</small>
@@ -4183,9 +4621,10 @@ export default function App(){
             );
            }
            const isMine=(m.senderId&&m.senderId===user.id)||m.senderName===user.username;
+           const senderAvatar=m.senderAvatarUrl||m.avatar_url||project.members.find(mb=>mb.id===m.senderId||mb.username===m.senderName)?.avatar_url||null;
            return (
             <div className={isMine?'chat-row mine':'chat-row'} key={m.id}>
-             {!isMine&&<span className="chat-avatar">{(m.senderName||'M').slice(0,2).toUpperCase()}</span>}
+             {!isMine&&<UserAvatar name={m.senderName||'M'} avatarUrl={senderAvatar} className="chat-avatar"/>}
              <div className={isMine?'bubble mine':'bubble'}>
               <div className="bubble-meta">
                <b>{isMine?'You':m.senderName}</b>
@@ -4317,9 +4756,10 @@ export default function App(){
               );
              }
              const isMine=(m.senderId&&m.senderId===user.id)||m.senderName===user.username;
+             const senderAvatar=m.senderAvatarUrl||m.avatar_url||(activeThread?.members||[]).find(mb=>mb.id===m.senderId||mb.username===m.senderName)?.avatar_url||project?.members?.find(mb=>mb.id===m.senderId||mb.username===m.senderName)?.avatar_url||null;
              return (
               <div className={isMine?'chat-row mine':'chat-row'} key={m.id}>
-               {!isMine&&<span className="chat-avatar">{(m.senderName||'M').slice(0,2).toUpperCase()}</span>}
+               {!isMine&&<UserAvatar name={m.senderName||'M'} avatarUrl={senderAvatar} className="chat-avatar"/>}
                <div className={isMine?'bubble mine':'bubble'}>
                 <div className="bubble-meta">
                  <b>{isMine?'You':m.senderName}</b>
@@ -4442,18 +4882,28 @@ export default function App(){
     {view==='profile'&&(
      <>
       <div className="welcome">
-       <div>
-        <div className="eyebrow">Your profile</div>
-        <h1 className="person-name-row">{user.username} {isNewcomerProfile(user)&&<NewcomerBadge title={`Visible to others until you receive ratings from ${MIN_RATED_PROJECTS_FOR_PUBLIC_RATING} projects`}/>}</h1>
-        <p>
-         {isNewcomerProfile(user)
-          ? <>Shown publicly as <b>Newcomer</b> ({getRatedProjectsCount(user)}/{MIN_RATED_PROJECTS_FOR_PUBLIC_RATING} rated projects)  |  Private matching rating: ★ {shownRating(user)}  |  {user.completedProjects} completed projects</>
-          : <>Public rating: ★ {shownRating(user)} (Teammate avg across {getRatedProjectsCount(user)} rated projects)  |  {user.completedProjects} completed projects</>}
-        </p>
-        {token&&user.email&&<p className="private-email">Private email: <b>{user.email}</b></p>}
+       <div className="profile-hero-head">
+        <UserAvatar person={user} className="avatar profile-hero-avatar"/>
+        <div>
+         <div className="eyebrow">Your profile</div>
+         <h1 className="person-name-row">{user.username} {isNewcomerProfile(user)&&<NewcomerBadge title={`Visible to others until you receive ratings from ${MIN_RATED_PROJECTS_FOR_PUBLIC_RATING} projects`}/>}</h1>
+         <p>
+          {isNewcomerProfile(user)
+           ? <>Shown publicly as <b>Newcomer</b> ({getRatedProjectsCount(user)}/{MIN_RATED_PROJECTS_FOR_PUBLIC_RATING} rated projects)  |  Private matching rating: ★ {shownRating(user)}  |  {user.completedProjects} completed projects</>
+           : <>Public rating: ★ {shownRating(user)} (Teammate avg across {getRatedProjectsCount(user)} rated projects)  |  {user.completedProjects} completed projects</>}
+         </p>
+         {token&&user.email&&<p className="private-email">Private email: <b>{user.email}</b></p>}
+        </div>
        </div>
        <button className="button" onClick={()=>openProfileEditor(user)}>Edit profile</button>
       </div>
+      <AvatarSettingsCard
+       user={user}
+       token={token}
+       demoCandidates={demoAvatarViewerPool}
+       onUpdated={applyAvatarUpdate}
+       notify={notify}
+      />
       <section className="panel profile-view"><ProfileDetails person={user} isSelf/></section>
      </>
     )}
@@ -4466,7 +4916,7 @@ export default function App(){
     return (
      <Modal onClose={()=>setModal('')}>
       <div className="profileModalHead">
-       <span className="avatar">{selected.username.slice(0,2).toUpperCase()}</span>
+       <UserAvatar person={viewingSelf?user:selected} className="avatar"/>
        <div>
         <h2 className="person-name-row">{selected.username} {selNewcomer&&<NewcomerBadge/>}</h2>
         <p>
@@ -4510,7 +4960,7 @@ export default function App(){
      <h2>{project?`Invite ${selected.username} to ${project.name}`:`Invite ${selected.username}`}</h2>
      <p className="muted">Share your project idea and what you'd love to build together. They can accept, chat first, or pass.</p>
      <div className="invite-target-card">
-      <span className="person-avatar">{selected.username.slice(0,2).toUpperCase()}</span>
+      <UserAvatar person={selected} className="person-avatar"/>
       <div className="invite-target-copy">
        <b className="person-name-row">{selected.username} {(isNewcomerProfile(selected)||!shownPublicRating(selected))&&<NewcomerBadge/>}</b>
        <small>
@@ -4583,7 +5033,7 @@ export default function App(){
             disabled={st==='sent'||st==='received'}
             onClick={()=>setSelected(p)}
            >
-            <span className="person-avatar">{p.username.slice(0,2).toUpperCase()}</span>
+            <UserAvatar person={p} className="person-avatar"/>
             <span className="compose-member-copy">
              <b>{p.username}</b>
              <small>{(p.skills||[]).slice(0,3).map(s=>s.role).join(' · ')||'No roles listed'}</small>
@@ -4611,7 +5061,7 @@ export default function App(){
      ):(
       <>
        <div className="invite-target-card">
-        <span className="person-avatar">{selected.username.slice(0,2).toUpperCase()}</span>
+        <UserAvatar person={selected} className="person-avatar"/>
         <div className="invite-target-copy">
          <b className="person-name-row">{selected.username} {(isNewcomerProfile(selected)||!shownPublicRating(selected))&&<NewcomerBadge/>}</b>
          <small>
@@ -4783,7 +5233,7 @@ export default function App(){
         const mn=isNewcomerProfile(m)||!mp;
         return (
          <button type="button" className="member-row" key={m.id} onClick={()=>{setModal('');openProfile(m);}}>
-          <span className="person-avatar">{(m.username||'M').slice(0,2).toUpperCase()}</span>
+          <UserAvatar person={m} className="person-avatar"/>
           <span className="member-row-copy">
            <b className="person-name-row">{m.username} {mn&&<NewcomerBadge/>}</b>
            <small>{(m.skills||[]).map(s=>s.role).join(' · ')}</small>
@@ -4837,7 +5287,7 @@ export default function App(){
       ):nominateCandidates.length?(
        nominateCandidates.map(({person:p,match,hasConflict,conflictText,inQueue})=>(
         <div className={`nominate-row${hasConflict?' conflicted':''}`} key={p.id}>
-         <span className="person-avatar vote-avatar">{(p.username||'M').slice(0,2).toUpperCase()}</span>
+         <UserAvatar person={p} className="person-avatar vote-avatar"/>
          <div className="nominate-copy">
           <div className="nominate-title-row">
            <b>{p.username}</b>

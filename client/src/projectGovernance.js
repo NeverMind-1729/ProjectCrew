@@ -285,9 +285,14 @@ export function redactProfileForViewer(profile, viewerId = null) {
   const copy = { ...profile };
   delete copy.selfAssessedRating;
   delete copy.email;
+  delete copy.avatar_visibility;
+  delete copy.allowedViewerIds;
+  delete copy.allowedViewers;
+  delete copy._rawAvatarPath;
 
   return {
     ...copy,
+    avatar_url: profile.avatar_url || null,
     rating: visible && Number.isFinite(Number(profile.rating)) && Number(profile.rating) > 0
       ? Number(profile.rating)
       : null,
