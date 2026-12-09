@@ -129,9 +129,14 @@ const isMissingTableError=err=>{
   return code==='42P01'||code==='PGRST205'||msg.includes('could not find the table')||(msg.includes('relation')&&msg.includes('does not exist'));
 };
 
-// Bounded server-memory fallback for project/invite chat, E2EE keys, & governance votes if optional Supabase tables aren't created yet
+const isCheckViolationError=err=>String(err?.code||'')==='23514';
+
+// Bounded server-memory fallback for project/invite/direct chat, blocks, E2EE keys, & governance votes
 const memoryProjectMessages=new Map();
 const memoryInviteMessages=new Map();
+const memoryDirectConversations=new Map();
+const memoryDirectMessages=new Map();
+const memoryUserBlocks=new Map();
 const memoryUserChatKeys=new Map();
 const memoryRoomKeys=new Map();
 const memoryRoomMinKeyVersion=new Map();
@@ -198,48 +203,45 @@ async function markMemberLeft(projectId,profileId,reason='left'){
   return leftAt;
 }
 
-// --- Unanimous close votes storage (Supabase primary + memory fallback) ---
+// --- Unanimous close votes storage (Supabase primary + write-through memory backup) ---
 async function getCloseVotesMap(projectId){
+  const memBucket=memoryCloseVotes.get(projectId);
+  const memMap=memBucket?Object.fromEntries(memBucket.entries()):{};
   const {data,error}=await supabase
     .from('project_close_votes')
     .select('voter_id,mode')
     .eq('project_id',projectId);
   if(error){
-    if(isMissingTableError(error)){
-      const bucket=memoryCloseVotes.get(projectId);
-      return bucket?Object.fromEntries(bucket.entries()):{};
+    if(!isMissingTableError(error)){
+      console.warn('getCloseVotesMap fallback:',error.code||error.message);
     }
-    throw error;
+    return memMap;
   }
-  return Object.fromEntries((data||[]).map(r=>[r.voter_id,r.mode]));
+  const dbMap=Object.fromEntries((data||[]).map(r=>[r.voter_id,r.mode]));
+  return Object.keys(dbMap).length?dbMap:memMap;
 }
 
 async function setCloseVote(projectId,voterId,mode){
   if(mode==='cancel'){
+    const bucket=memoryCloseVotes.get(projectId);
+    if(bucket)bucket.delete(voterId);
     const {error}=await supabase
       .from('project_close_votes')
       .delete()
       .eq('project_id',projectId)
       .eq('voter_id',voterId);
     if(error&&!isMissingTableError(error))throw error;
-    const bucket=memoryCloseVotes.get(projectId);
-    if(bucket)bucket.delete(voterId);
     return;
   }
+  if(!memoryCloseVotes.has(projectId)){
+    trimMap(memoryCloseVotes,MAX_MEMORY_PROJECTS);
+    memoryCloseVotes.set(projectId,new Map());
+  }
+  memoryCloseVotes.get(projectId).set(voterId,mode);
   const {error}=await supabase
     .from('project_close_votes')
     .upsert({project_id:projectId,voter_id:voterId,mode},{onConflict:'project_id,voter_id'});
-  if(error){
-    if(isMissingTableError(error)){
-      if(!memoryCloseVotes.has(projectId)){
-        trimMap(memoryCloseVotes,MAX_MEMORY_PROJECTS);
-        memoryCloseVotes.set(projectId,new Map());
-      }
-      memoryCloseVotes.get(projectId).set(voterId,mode);
-      return;
-    }
-    throw error;
-  }
+  if(error&&!isMissingTableError(error))throw error;
 }
 
 async function clearCloseVotes(projectId){
@@ -693,6 +695,8 @@ async function upsertUserChatKey(profileId,publicKey,wrappedPrivateKey){
 }
 
 async function loadRoomKeys(roomType,roomId){
+  const bucketKey=`${roomType}:${roomId}`;
+  const memRows=memoryRoomKeys.get(bucketKey)||[];
   const {data,error}=await supabase
     .from('chat_room_keys')
     .select('room_type,room_id,recipient_id,key_version,sender_id,sender_public_key,iv,wrapped_key,created_at')
@@ -700,12 +704,19 @@ async function loadRoomKeys(roomType,roomId){
     .eq('room_id',roomId)
     .order('key_version',{ascending:true});
   if(error){
-    if(isMissingTableError(error)){
-      return {rows:memoryRoomKeys.get(`${roomType}:${roomId}`)||[],persisted:false};
+    if(isMissingTableError(error)||isCheckViolationError(error)){
+      return {rows:memRows,persisted:false};
     }
     throw error;
   }
-  return {rows:data||[],persisted:true};
+  const dbRows=data||[];
+  if(!memRows.length)return {rows:dbRows,persisted:true};
+  const merged=new Map(dbRows.map(r=>[`${r.recipient_id}:${r.key_version}`,r]));
+  for(const r of memRows){
+    const k=`${r.recipient_id}:${r.key_version}`;
+    if(!merged.has(k))merged.set(k,r);
+  }
+  return {rows:[...merged.values()],persisted:dbRows.length>0};
 }
 
 async function saveRoomKeys(roomType,roomId,entries){
@@ -724,7 +735,7 @@ async function saveRoomKeys(roomType,roomId,entries){
     .from('chat_room_keys')
     .upsert(payload,{onConflict:'room_type,room_id,recipient_id,key_version'});
   if(error){
-    if(isMissingTableError(error)){
+    if(isMissingTableError(error)||isCheckViolationError(error)){
       const bucketKey=`${roomType}:${roomId}`;
       const existing=memoryRoomKeys.get(bucketKey)||[];
       const map=new Map(existing.map(r=>[`${r.recipient_id}:${r.key_version}`,r]));
@@ -752,19 +763,328 @@ async function bumpProjectChatKeyEpoch(projectId){
   memoryRoomMinKeyVersion.set(bucketKey,nextMin);
 }
 
+// --- User blocking helpers (Supabase primary + memory fallback) ---
+async function loadBlockRelations(userId){
+  const iBlocked=new Set();
+  const blockedMe=new Set();
+  const iBlockedRows=[];
+  if(!userId)return {iBlocked,blockedMe,eitherBlocked:new Set(),iBlockedRows};
+
+  const [outRes,inRes]=await Promise.all([
+    supabase.from('user_blocks').select('blocked_id,created_at').eq('blocker_id',userId),
+    supabase.from('user_blocks').select('blocker_id').eq('blocked_id',userId)
+  ]);
+
+  if(outRes.error||inRes.error){
+    const err=outRes.error||inRes.error;
+    if(!isMissingTableError(err))throw err;
+    const outMap=memoryUserBlocks.get(userId);
+    if(outMap){
+      for(const [bid,createdAt] of outMap.entries()){
+        iBlocked.add(bid);
+        iBlockedRows.push({blockedId:bid,createdAt});
+      }
+    }
+    for(const [blockerId,map] of memoryUserBlocks.entries()){
+      if(map.has(userId))blockedMe.add(blockerId);
+    }
+    return {
+      iBlocked,
+      blockedMe,
+      eitherBlocked:new Set([...iBlocked,...blockedMe]),
+      iBlockedRows
+    };
+  }
+
+  for(const row of outRes.data||[]){
+    iBlocked.add(row.blocked_id);
+    iBlockedRows.push({blockedId:row.blocked_id,createdAt:row.created_at});
+  }
+  for(const row of inRes.data||[]){
+    blockedMe.add(row.blocker_id);
+  }
+  // Merge any session fallback blocks if present
+  const outMap=memoryUserBlocks.get(userId);
+  if(outMap){
+    for(const [bid,createdAt] of outMap.entries()){
+      if(!iBlocked.has(bid)){
+        iBlocked.add(bid);
+        iBlockedRows.push({blockedId:bid,createdAt});
+      }
+    }
+  }
+  for(const [blockerId,map] of memoryUserBlocks.entries()){
+    if(map.has(userId))blockedMe.add(blockerId);
+  }
+  return {
+    iBlocked,
+    blockedMe,
+    eitherBlocked:new Set([...iBlocked,...blockedMe]),
+    iBlockedRows
+  };
+}
+
+async function isBlockedBetween(userA,userB){
+  if(!userA||!userB||userA===userB)return false;
+  const rel=await loadBlockRelations(userA);
+  return rel.eitherBlocked.has(userB);
+}
+
+async function addUserBlock(blockerId,blockedId){
+  const now=new Date().toISOString();
+  if(!memoryUserBlocks.has(blockerId)){
+    trimMap(memoryUserBlocks,MAX_MEMORY_KEY_USERS);
+    memoryUserBlocks.set(blockerId,new Map());
+  }
+  memoryUserBlocks.get(blockerId).set(blockedId,now);
+  const {error}=await supabase
+    .from('user_blocks')
+    .upsert({blocker_id:blockerId,blocked_id:blockedId,created_at:now},{onConflict:'blocker_id,blocked_id'});
+  if(error&&!isMissingTableError(error))throw error;
+  // Automatically close open pending / chat_only direct invites between these two users
+  await Promise.all([
+    supabase
+      .from('invites')
+      .update({status:'passed',responded_at:now})
+      .eq('sender_id',blockerId)
+      .eq('recipient_id',blockedId)
+      .in('status',['pending','chat_only']),
+    supabase
+      .from('invites')
+      .update({status:'passed',responded_at:now})
+      .eq('sender_id',blockedId)
+      .eq('recipient_id',blockerId)
+      .in('status',['pending','chat_only'])
+  ]).catch(()=>{});
+}
+
+async function removeUserBlock(blockerId,blockedId){
+  const bucket=memoryUserBlocks.get(blockerId);
+  if(bucket)bucket.delete(blockedId);
+  const {error}=await supabase
+    .from('user_blocks')
+    .delete()
+    .eq('blocker_id',blockerId)
+    .eq('blocked_id',blockedId);
+  if(error&&!isMissingTableError(error))throw error;
+}
+
+// --- Past teammates & direct conversation helpers ---
+async function getWorkedTogetherMap(userId){
+  const result=new Map();
+  if(!userId)return result;
+  const {data:myRows,error:me}=await supabase
+    .from('project_members')
+    .select('project_id')
+    .eq('profile_id',userId);
+  if(me)throw me;
+  const projectIds=[...new Set((myRows||[]).map(r=>r.project_id).filter(Boolean))];
+  if(!projectIds.length)return result;
+
+  const [{data:projs,error:pe},allMemberRows]=await Promise.all([
+    supabase.from('projects').select('id,name,status,created_at,completed_at').in('id',projectIds),
+    loadProjectMemberRows(projectIds)
+  ]);
+  if(pe)throw pe;
+
+  const projById=new Map((projs||[]).map(p=>[p.id,p]));
+  const rowsByProject=new Map();
+  for(const r of allMemberRows){
+    const list=rowsByProject.get(r.project_id)||[];
+    list.push(r);
+    rowsByProject.set(r.project_id,list);
+  }
+
+  for(const pid of projectIds){
+    const proj=projById.get(pid);
+    if(!proj)continue;
+    const rows=rowsByProject.get(pid)||[];
+    const myRow=rows.find(r=>r.profile_id===userId);
+    if(!myRow||myRow.left_reason==='kicked')continue;
+    for(const r of rows){
+      if(r.profile_id===userId||r.left_reason==='kicked')continue;
+      const entry=result.get(r.profile_id)||{partnerId:r.profile_id,sharedProjects:[]};
+      if(!entry.sharedProjects.some(sp=>sp.id===proj.id)){
+        entry.sharedProjects.push({
+          id:proj.id,
+          name:proj.name,
+          status:proj.status,
+          createdAt:proj.created_at,
+          completedAt:proj.completed_at||null
+        });
+      }
+      result.set(r.profile_id,entry);
+    }
+  }
+  return result;
+}
+
+function normalizePairIds(userA,userB){
+  return String(userA)<String(userB)?[userA,userB]:[userB,userA];
+}
+
+async function listDirectConversationsForUser(userId){
+  const {data,error}=await supabase
+    .from('direct_conversations')
+    .select('id,user_a,user_b,created_at')
+    .or(`user_a.eq.${userId},user_b.eq.${userId}`)
+    .order('created_at',{ascending:false});
+  if(error){
+    if(isMissingTableError(error)){
+      return [...memoryDirectConversations.values()].filter(c=>c.user_a===userId||c.user_b===userId);
+    }
+    throw error;
+  }
+  return data||[];
+}
+
+async function getOrCreateDirectConversation(userA,userB){
+  const [ua,ub]=normalizePairIds(userA,userB);
+  const {data:existing,error:fe}=await supabase
+    .from('direct_conversations')
+    .select('id,user_a,user_b,created_at')
+    .eq('user_a',ua)
+    .eq('user_b',ub)
+    .maybeSingle();
+  if(fe){
+    if(isMissingTableError(fe)){
+      const pairKey=`${ua}:${ub}`;
+      for(const conv of memoryDirectConversations.values()){
+        if(`${conv.user_a}:${conv.user_b}`===pairKey)return {conversation:conv,persisted:false};
+      }
+      const created={id:crypto.randomUUID(),user_a:ua,user_b:ub,created_at:new Date().toISOString()};
+      trimMap(memoryDirectConversations,MAX_MEMORY_PROJECTS*2);
+      memoryDirectConversations.set(created.id,created);
+      return {conversation:created,persisted:false};
+    }
+    throw fe;
+  }
+  if(existing)return {conversation:existing,persisted:true};
+  const {data:inserted,error:ie}=await supabase
+    .from('direct_conversations')
+    .insert({user_a:ua,user_b:ub})
+    .select('id,user_a,user_b,created_at')
+    .single();
+  if(ie){
+    if(isMissingTableError(ie)){
+      const pairKey=`${ua}:${ub}`;
+      for(const conv of memoryDirectConversations.values()){
+        if(`${conv.user_a}:${conv.user_b}`===pairKey)return {conversation:conv,persisted:false};
+      }
+      const created={id:crypto.randomUUID(),user_a:ua,user_b:ub,created_at:new Date().toISOString()};
+      trimMap(memoryDirectConversations,MAX_MEMORY_PROJECTS*2);
+      memoryDirectConversations.set(created.id,created);
+      return {conversation:created,persisted:false};
+    }
+    throw ie;
+  }
+  return {conversation:inserted,persisted:true};
+}
+
+async function loadDirectConversationForUser(convId,userId){
+  const {data,error}=await supabase
+    .from('direct_conversations')
+    .select('id,user_a,user_b,created_at')
+    .eq('id',convId)
+    .maybeSingle();
+  if(error){
+    if(isMissingTableError(error)){
+      const conv=memoryDirectConversations.get(convId)||null;
+      if(!conv)return {error:404,message:'Conversation not found.'};
+      if(conv.user_a!==userId&&conv.user_b!==userId)return {error:403,message:'Participants only.'};
+      const partnerId=conv.user_a===userId?conv.user_b:conv.user_a;
+      if(await isBlockedBetween(userId,partnerId)){
+        return {error:403,message:'Messaging is unavailable because one of you has blocked the other.'};
+      }
+      return {conversation:conv,partnerId,persisted:false};
+    }
+    throw error;
+  }
+  if(!data)return {error:404,message:'Conversation not found.'};
+  if(data.user_a!==userId&&data.user_b!==userId){
+    return {error:403,message:'Only conversation participants can access this.'};
+  }
+  const partnerId=data.user_a===userId?data.user_b:data.user_a;
+  if(await isBlockedBetween(userId,partnerId)){
+    return {error:403,message:'Messaging is unavailable because one of you has blocked the other.'};
+  }
+  return {conversation:data,partnerId,persisted:true};
+}
+
+function pushMemoryDirectMessage(conversationId,entry){
+  if(!memoryDirectMessages.has(conversationId)){
+    trimMap(memoryDirectMessages,MAX_MEMORY_PROJECTS*2);
+    memoryDirectMessages.set(conversationId,[]);
+  }
+  const bucket=memoryDirectMessages.get(conversationId);
+  bucket.push(entry);
+  if(bucket.length>MAX_MEMORY_MESSAGES_PER_PROJECT){
+    bucket.splice(0,bucket.length-MAX_MEMORY_MESSAGES_PER_PROJECT);
+  }
+  return entry;
+}
+
+async function formatDirectMessages(rows){
+  const list=Array.isArray(rows)?rows:[];
+  const senderIds=[...new Set(list.map(r=>r.sender_id).filter(Boolean))];
+  let nameById=new Map();
+  if(senderIds.length){
+    const {data:profs}=await supabase
+      .from('profiles')
+      .select('id,username')
+      .in('id',senderIds);
+    nameById=new Map((profs||[]).map(p=>[p.id,p.username]));
+  }
+  return list.map(r=>({
+    id:r.id,
+    conversationId:r.conversation_id,
+    senderId:r.sender_id||null,
+    senderName:r.kind==='system'?'ProjectCrew':(r.senderName||nameById.get(r.sender_id)||'Member'),
+    body:r.body,
+    kind:r.kind==='system'?'system':'message',
+    createdAt:r.created_at
+  }));
+}
+
+async function requireProjectChatMember(projectId,userId){
+  const {data:proj,error:pe}=await supabase
+    .from('projects')
+    .select('id,name,status')
+    .eq('id',projectId)
+    .maybeSingle();
+  if(pe)throw pe;
+  if(!proj)return {error:404,message:'Project not found.'};
+
+  const rows=await loadProjectMemberRows([projectId]);
+  const myRow=rows.find(r=>r.profile_id===userId);
+  if(!myRow)return {error:403,message:'Only project members can access this chat.'};
+  if(myRow.left_reason==='kicked'){
+    return {error:403,message:'Removed members cannot access this project chat.'};
+  }
+  if(proj.status==='active'){
+    if(myRow.left_at)return {error:403,message:'Only current active members can access active project chat.'};
+    const activeParticipantIds=rows.filter(r=>!r.left_at).map(r=>r.profile_id).filter(Boolean);
+    return {project:proj,activeParticipantIds};
+  }
+  // Completed or dissolved project: all non-kicked members who worked on the project can continue chatting
+  const activeParticipantIds=rows
+    .filter(r=>r.left_reason!=='kicked')
+    .map(r=>r.profile_id)
+    .filter(Boolean);
+  return {project:proj,activeParticipantIds};
+}
+
 async function getChatRoomAccess(roomType,roomId,userId){
   if(roomType==='project'){
-    const access=await requireActiveProjectMember(roomId,userId);
+    return requireProjectChatMember(roomId,userId);
+  }
+  if(roomType==='direct'){
+    const access=await loadDirectConversationForUser(roomId,userId);
     if(access.error)return access;
-    const {data:members,error:me}=await supabase
-      .from('project_members')
-      .select('profile_id')
-      .eq('project_id',roomId)
-      .is('left_at',null)
-      .order('joined_at',{ascending:true});
-    if(me)throw me;
-    const activeParticipantIds=(members||[]).map(m=>m.profile_id).filter(Boolean);
-    return {activeParticipantIds,project:access.project};
+    return {
+      activeParticipantIds:[access.conversation.user_a,access.conversation.user_b],
+      conversation:access.conversation
+    };
   }
   const {data:invite,error:ie}=await supabase
     .from('invites')
@@ -775,6 +1095,10 @@ async function getChatRoomAccess(roomType,roomId,userId){
   if(!invite)return {error:404,message:'Invitation conversation not found.'};
   if(invite.sender_id!==userId&&invite.recipient_id!==userId){
     return {error:403,message:'Only invitation participants can access this conversation.'};
+  }
+  const partnerId=invite.sender_id===userId?invite.recipient_id:invite.sender_id;
+  if(await isBlockedBetween(userId,partnerId)){
+    return {error:403,message:'Messaging is unavailable because one of you has blocked the other.'};
   }
   return {activeParticipantIds:[invite.sender_id,invite.recipient_id],invite};
 }
@@ -1632,7 +1956,11 @@ app.get('/api/people/suggestions',auth,asyncRoute(async(req,res)=>{
   const me=await getProfile(req.userId);
   if(!me?.profileComplete)return fail(res,409,'Finish your profile first.');
   if(await currentProject(req.userId))return res.json([]);
-  const candidates=await availableProfiles(req.userId);
+  const [rawCandidates,blocks]=await Promise.all([
+    availableProfiles(req.userId),
+    loadBlockRelations(req.userId)
+  ]);
+  const candidates=rawCandidates.filter(person=>!blocks.eitherBlocked.has(person.id));
   const matches=candidates
     .filter(person=>
       !hasProhibitedRole(me.prohibitedRoles,person.skills)&&
@@ -1696,7 +2024,11 @@ app.get('/api/people/search',auth,asyncRoute(async(req,res)=>{
       .filter(Boolean);
   }
 
-  const allAvailable=await availableProfiles(req.userId);
+  const [rawAvailable,blocks]=await Promise.all([
+    availableProfiles(req.userId),
+    loadBlockRelations(req.userId)
+  ]);
+  const allAvailable=rawAvailable.filter(p=>!blocks.eitherBlocked.has(p.id));
   let activeTeamProfile=null;
   if(wantTeamFit){
     const activeProj=await currentProject(req.userId);
@@ -1794,6 +2126,9 @@ app.post('/api/invites',auth,asyncRoute(async(req,res)=>{
 
   const recipient=await getProfile(parsed.data.recipientId);
   if(!recipient||!recipient.profileComplete)return fail(res,404,'Member profile not found.');
+  if(await isBlockedBetween(req.userId,parsed.data.recipientId)){
+    return fail(res,403,'You cannot send an invitation because one of you has blocked the other.');
+  }
 
   if(parsed.data.projectId){
     const {data:memberRow}=await supabase
@@ -1839,9 +2174,10 @@ app.get('/api/invites/sent',auth,asyncRoute(async(req,res)=>{
     .order('created_at',{ascending:false})
     .limit(100);
   if(statusFilter.success)query=query.eq('status',statusFilter.data);
-  const {data,error}=await query;
+  const [{data,error},blocks]=await Promise.all([query,loadBlockRelations(req.userId)]);
   if(error)throw error;
-  res.json(await enrichInviteRows(data||[],req.userId));
+  const visible=(data||[]).filter(r=>!blocks.eitherBlocked.has(r.recipient_id));
+  res.json(await enrichInviteRows(visible,req.userId));
 }));
 
 app.get('/api/invites',auth,asyncRoute(async(req,res)=>{
@@ -1853,9 +2189,10 @@ app.get('/api/invites',auth,asyncRoute(async(req,res)=>{
     .order('created_at',{ascending:false})
     .limit(100);
   if(statusFilter.success)query=query.eq('status',statusFilter.data);
-  const {data,error}=await query;
+  const [{data,error},blocks]=await Promise.all([query,loadBlockRelations(req.userId)]);
   if(error)throw error;
-  res.json(await enrichInviteRows(data||[],req.userId));
+  const visible=(data||[]).filter(r=>!blocks.eitherBlocked.has(r.sender_id));
+  res.json(await enrichInviteRows(visible,req.userId));
 }));
 
 app.post('/api/invites/:id/respond',auth,asyncRoute(async(req,res)=>{
@@ -1872,6 +2209,9 @@ app.post('/api/invites/:id/respond',auth,asyncRoute(async(req,res)=>{
     .maybeSingle();
   if(error)throw error;
   if(!invite)return fail(res,404,'Invite not found.');
+  if(await isBlockedBetween(req.userId,invite.sender_id)){
+    return fail(res,403,'This invitation is unavailable because one of you has blocked the other.');
+  }
   if(invite.status==='chat_only'&&choice.data==='chat_only'){
     return res.json({status:'chat_only',project:null});
   }
@@ -1947,6 +2287,9 @@ app.post('/api/projects/:id/invites',auth,asyncRoute(async(req,res)=>{
   if(!m)return fail(res,403,'Only current project members can invite someone.');
   const recipient=await getProfile(parsed.data.recipientId);
   if(!recipient||!recipient.profileComplete)return fail(res,404,'Member profile not found.');
+  if(await isBlockedBetween(req.userId,parsed.data.recipientId)){
+    return fail(res,403,'You cannot invite this member because one of you has blocked the other.');
+  }
   if(await currentProject(parsed.data.recipientId))return fail(res,409,'That person is already working on a project.');
   const {data:dup}=await supabase
     .from('invites')
@@ -1984,17 +2327,20 @@ app.get('/api/teams/suggestions',auth,asyncRoute(async(req,res)=>{
       }
     });
   }
-  const [allTeams,myReqRes]=await Promise.all([
+  const [allTeams,myReqRes,blocks]=await Promise.all([
     loadActiveTeams(),
     supabase
       .from('join_requests')
       .select('id,project_id,status')
       .eq('candidate_id',req.userId)
-      .eq('status','voting')
+      .eq('status','voting'),
+    loadBlockRelations(req.userId)
   ]);
   if(myReqRes.error)throw myReqRes.error;
   const pendingByProject=new Map((myReqRes.data||[]).map(r=>[r.project_id,r]));
-  const otherTeams=allTeams.filter(team=>!team.members.some(m=>m.id===req.userId));
+  const otherTeams=allTeams.filter(
+    team=>!team.members.some(m=>m.id===req.userId)&&!team.members.some(m=>blocks.eitherBlocked.has(m.id))
+  );
 
   const stats={
     onActiveProject:false,
@@ -2049,6 +2395,10 @@ app.post('/api/projects/:id/join-requests',auth,asyncRoute(async(req,res)=>{
   const [team]=await loadActiveTeams([idCheck.data]);
   if(!team)return fail(res,404,'Active team not found.');
   if(team.members.some(m=>m.id===req.userId))return fail(res,409,'You are already a member of this team.');
+  const blocks=await loadBlockRelations(req.userId);
+  if(team.members.some(m=>blocks.eitherBlocked.has(m.id))){
+    return fail(res,403,'You cannot request to join this team because a member and you have blocked each other.');
+  }
 
   const check=evaluateTeamMatch(me,team.teamProfile);
   if(check.reason==='team_prohibits_user_role'){
@@ -2117,7 +2467,7 @@ app.get('/api/projects/current',auth,asyncRoute(async(req,res)=>{
   if(!team)return res.json(null);
   const activeIds=team.members.map(m=>m.id);
   const [closeVotesMap,kickProposals,historyList]=await Promise.all([
-    getCloseVotesMap(p.id).catch(()=>({})),
+    getCloseVotesMap(p.id),
     enrichKickProposals(p.id,activeIds,req.userId).catch(()=>[]),
     buildProjectHistoryForUser(req.userId,[p.id]).catch(()=>[])
   ]);
@@ -2192,6 +2542,10 @@ app.post('/api/projects/:id/nominate',auth,asyncRoute(async(req,res)=>{
   const candidate=await getProfile(parsed.data.candidateId);
   if(!candidate||!candidate.profileComplete){
     return fail(res,404,'Member profile not found or incomplete.');
+  }
+  const candBlocks=await loadBlockRelations(parsed.data.candidateId);
+  if(team.members.some(m=>candBlocks.eitherBlocked.has(m.id))){
+    return fail(res,403,'Cannot propose this member because a block exists between them and someone on the team.');
   }
   if(await currentProject(parsed.data.candidateId)){
     return fail(res,409,'That person is already working on an active project.');
@@ -2345,7 +2699,7 @@ app.put('/api/me/chat-key',auth,asyncRoute(async(req,res)=>{
 }));
 
 app.get('/api/chat-keys/:roomType/:roomId',auth,asyncRoute(async(req,res)=>{
-  const roomTypeCheck=z.enum(['project','invite']).safeParse(req.params.roomType);
+  const roomTypeCheck=z.enum(['project','invite','direct']).safeParse(req.params.roomType);
   const roomIdCheck=z.string().uuid().safeParse(req.params.roomId);
   if(!roomTypeCheck.success||!roomIdCheck.success){
     return fail(res,400,'Invalid encrypted chat room identifier.');
@@ -2410,7 +2764,7 @@ app.get('/api/chat-keys/:roomType/:roomId',auth,asyncRoute(async(req,res)=>{
 }));
 
 app.post('/api/chat-keys/:roomType/:roomId/share',auth,asyncRoute(async(req,res)=>{
-  const roomTypeCheck=z.enum(['project','invite']).safeParse(req.params.roomType);
+  const roomTypeCheck=z.enum(['project','invite','direct']).safeParse(req.params.roomType);
   const roomIdCheck=z.string().uuid().safeParse(req.params.roomId);
   if(!roomTypeCheck.success||!roomIdCheck.success){
     return fail(res,400,'Invalid encrypted chat room identifier.');
@@ -2419,9 +2773,6 @@ app.post('/api/chat-keys/:roomType/:roomId/share',auth,asyncRoute(async(req,res)
   const roomId=roomIdCheck.data;
   const access=await getChatRoomAccess(roomType,roomId,req.userId);
   if(access.error)return fail(res,access.error,access.message);
-  if(roomType==='project'&&access.project?.status!=='active'){
-    return fail(res,409,'This project is no longer active.');
-  }
   if(roomType==='invite'&&(access.invite?.status==='passed'||access.invite?.status==='expired')){
     return fail(res,409,'This invitation is closed.');
   }
@@ -2544,7 +2895,7 @@ app.post('/api/invites/:id/messages',auth,rateLimit('invite-chat',45,60*1000),as
 app.get('/api/projects/:id/messages',auth,asyncRoute(async(req,res)=>{
   const projectId=z.string().uuid().safeParse(req.params.id);
   if(!projectId.success)return fail(res,400,'Invalid project ID.');
-  const access=await requireActiveProjectMember(projectId.data,req.userId);
+  const access=await requireProjectChatMember(projectId.data,req.userId);
   if(access.error)return fail(res,access.error,access.message);
   const limitRaw=Number(req.query.limit||120);
   const limit=Number.isFinite(limitRaw)?Math.max(1,Math.min(200,Math.floor(limitRaw))):120;
@@ -2582,7 +2933,7 @@ app.post('/api/projects/:id/messages',auth,rateLimit('project-chat',45,60*1000),
   if(!isValidE2EEEnvelope(parsed.data.body)){
     return fail(res,400,'Messages must be end-to-end encrypted.');
   }
-  const access=await requireActiveProjectMember(projectId.data,req.userId,{requireActiveProject:true});
+  const access=await requireProjectChatMember(projectId.data,req.userId);
   if(access.error)return fail(res,access.error,access.message);
 
   const {data,error}=await supabase
@@ -2916,33 +3267,308 @@ app.delete('/api/projects/:id/kick-votes/:proposalId',auth,asyncRoute(async(req,
   res.json({ok:true,id:proposal.id});
 }));
 
+// --- Blocking routes ---
+app.get('/api/blocks',auth,asyncRoute(async(req,res)=>{
+  const rel=await loadBlockRelations(req.userId);
+  const blockedIds=[...rel.iBlocked];
+  const profs=blockedIds.length?await publicProfiles(blockedIds):[];
+  const byId=new Map(profs.map(p=>[p.id,redactProfileForViewer(p,req.userId)]));
+  const createdMap=new Map(rel.iBlockedRows.map(r=>[r.blockedId,r.createdAt]));
+  const blockedUsers=blockedIds
+    .map(id=>{
+      const p=byId.get(id);
+      if(!p)return {id,username:'Member',isNewcomer:true,ratingVisible:false,rating:null,completedProjects:0,skills:[],blockedAt:createdMap.get(id)||null};
+      return {...p,blockedAt:createdMap.get(id)||null};
+    })
+    .sort((a,b)=>new Date(b.blockedAt||0).getTime()-new Date(a.blockedAt||0).getTime());
+  res.json({blockedIds,blockedUsers});
+}));
+
+app.post('/api/blocks',auth,asyncRoute(async(req,res)=>{
+  const parsed=z.object({blockedId:z.string().uuid()}).safeParse(req.body||{});
+  if(!parsed.success)return fail(res,400,'Choose a valid user to block.');
+  if(parsed.data.blockedId===req.userId)return fail(res,400,'You cannot block yourself.');
+  const target=await getProfile(parsed.data.blockedId);
+  if(!target)return fail(res,404,'User not found.');
+  await addUserBlock(req.userId,parsed.data.blockedId);
+  res.status(201).json({
+    ok:true,
+    blockedId:parsed.data.blockedId,
+    blockedUser:redactProfileForViewer(target,req.userId)
+  });
+}));
+
+app.delete('/api/blocks/:blockedId',auth,asyncRoute(async(req,res)=>{
+  const idCheck=z.string().uuid().safeParse(req.params.blockedId);
+  if(!idCheck.success)return fail(res,400,'Invalid user ID.');
+  await removeUserBlock(req.userId,idCheck.data);
+  res.json({ok:true,blockedId:idCheck.data});
+}));
+
+// --- Past teammates & 1-on-1 direct E2EE chat routes ---
+app.get('/api/past-teammates',auth,asyncRoute(async(req,res)=>{
+  const [workedMap,blocks,convs]=await Promise.all([
+    getWorkedTogetherMap(req.userId),
+    loadBlockRelations(req.userId),
+    listDirectConversationsForUser(req.userId).catch(()=>[])
+  ]);
+  const convByPartner=new Map();
+  for(const c of convs){
+    const pid=c.user_a===req.userId?c.user_b:c.user_a;
+    convByPartner.set(pid,c.id);
+  }
+  const partnerIds=[...workedMap.keys()].filter(pid=>!blocks.eitherBlocked.has(pid));
+  const [profs,activeRows]=await Promise.all([
+    partnerIds.length?publicProfiles(partnerIds):[],
+    partnerIds.length
+      ? supabase.from('project_members').select('profile_id,projects!inner(status)').in('profile_id',partnerIds).is('left_at',null).eq('projects.status','active')
+      : {data:[]}
+  ]);
+  const busySet=new Set((activeRows.data||[]).map(r=>r.profile_id));
+  const byId=new Map(profs.map(p=>[p.id,redactProfileForViewer(p,req.userId)]));
+  const teammates=partnerIds
+    .map(pid=>{
+      const profile=byId.get(pid);
+      if(!profile)return null;
+      const sharedProjects=(workedMap.get(pid)?.sharedProjects||[]).sort(
+        (a,b)=>new Date(b.completedAt||b.createdAt||0).getTime()-new Date(a.completedAt||b.createdAt||0).getTime()
+      );
+      return {
+        ...profile,
+        busyOnProject:busySet.has(pid),
+        sharedProjects,
+        directConversationId:convByPartner.get(pid)||null
+      };
+    })
+    .filter(Boolean)
+    .sort((a,b)=>a.username.localeCompare(b.username));
+  res.json({teammates});
+}));
+
+app.get('/api/direct-chats',auth,asyncRoute(async(req,res)=>{
+  const [convs,blocks,workedMap]=await Promise.all([
+    listDirectConversationsForUser(req.userId),
+    loadBlockRelations(req.userId),
+    getWorkedTogetherMap(req.userId)
+  ]);
+  const visible=convs.filter(c=>{
+    const partnerId=c.user_a===req.userId?c.user_b:c.user_a;
+    return !blocks.eitherBlocked.has(partnerId);
+  });
+  const partnerIds=visible.map(c=>c.user_a===req.userId?c.user_b:c.user_a);
+  const profs=partnerIds.length?await publicProfiles(partnerIds):[];
+  const byId=new Map(profs.map(p=>[p.id,redactProfileForViewer(p,req.userId)]));
+  res.json({
+    conversations:visible.map(c=>{
+      const partnerId=c.user_a===req.userId?c.user_b:c.user_a;
+      return {
+        id:c.id,
+        partnerId,
+        partner:byId.get(partnerId)||{id:partnerId,username:'Member',isNewcomer:true,ratingVisible:false,rating:null,completedProjects:0,skills:[]},
+        sharedProjects:workedMap.get(partnerId)?.sharedProjects||[],
+        createdAt:c.created_at
+      };
+    })
+  });
+}));
+
+app.post('/api/direct-chats',auth,asyncRoute(async(req,res)=>{
+  const parsed=z.object({partnerId:z.string().uuid()}).safeParse(req.body||{});
+  if(!parsed.success)return fail(res,400,'Choose a valid teammate to chat with.');
+  const partnerId=parsed.data.partnerId;
+  if(partnerId===req.userId)return fail(res,400,'Choose another member.');
+  if(await isBlockedBetween(req.userId,partnerId)){
+    return fail(res,403,'Chat is unavailable because one of you has blocked the other.');
+  }
+  const workedMap=await getWorkedTogetherMap(req.userId);
+  const shared=workedMap.get(partnerId)?.sharedProjects||[];
+  if(!shared.length){
+    return fail(res,403,'Direct teammate chat is available for people you have worked with on a project.');
+  }
+  const [{conversation,persisted},[partnerProf]]=await Promise.all([
+    getOrCreateDirectConversation(req.userId,partnerId),
+    publicProfiles([partnerId])
+  ]);
+  res.status(201).json({
+    id:conversation.id,
+    partnerId,
+    partner:partnerProf?redactProfileForViewer(partnerProf,req.userId):{id:partnerId,username:'Member',isNewcomer:true,ratingVisible:false,rating:null,completedProjects:0,skills:[]},
+    sharedProjects:shared,
+    createdAt:conversation.created_at,
+    persisted
+  });
+}));
+
+app.get('/api/direct-chats/:id/messages',auth,asyncRoute(async(req,res)=>{
+  const convId=z.string().uuid().safeParse(req.params.id);
+  if(!convId.success)return fail(res,400,'Invalid conversation ID.');
+  const access=await loadDirectConversationForUser(convId.data,req.userId);
+  if(access.error)return fail(res,access.error,access.message);
+
+  const limitRaw=Number(req.query.limit||120);
+  const limit=Number.isFinite(limitRaw)?Math.max(1,Math.min(200,Math.floor(limitRaw))):120;
+  const afterRaw=typeof req.query.after==='string'?req.query.after.trim():'';
+  const afterValid=afterRaw&&!Number.isNaN(Date.parse(afterRaw))?new Date(afterRaw).toISOString():null;
+
+  let query=supabase
+    .from('direct_messages')
+    .select('id,conversation_id,sender_id,body,kind,created_at')
+    .eq('conversation_id',convId.data)
+    .order('created_at',{ascending:true})
+    .limit(limit);
+  if(afterValid)query=query.gt('created_at',afterValid);
+
+  const {data,error}=await query;
+  if(error){
+    if(isMissingTableError(error)){
+      const rows=(memoryDirectMessages.get(convId.data)||[])
+        .filter(m=>!afterValid||m.created_at>afterValid)
+        .slice(-limit);
+      const formatted=await formatDirectMessages(rows);
+      return res.json({messages:formatted,persisted:false});
+    }
+    throw error;
+  }
+  const formatted=await formatDirectMessages(data||[]);
+  res.json({messages:formatted,persisted:true});
+}));
+
+app.post('/api/direct-chats/:id/messages',auth,rateLimit('direct-chat',45,60*1000),asyncRoute(async(req,res)=>{
+  const convId=z.string().uuid().safeParse(req.params.id);
+  if(!convId.success)return fail(res,400,'Invalid conversation ID.');
+  const parsed=z.object({body:z.string().trim().min(1,'Write a message first.').max(MAX_E2EE_ENVELOPE_CHARS,'Message envelope too large.')}).safeParse(req.body);
+  if(!parsed.success)return fail(res,400,parsed.error.issues[0]?.message||'Write a message first.');
+  if(!isValidE2EEEnvelope(parsed.data.body)){
+    return fail(res,400,'Messages must be end-to-end encrypted.');
+  }
+  const access=await loadDirectConversationForUser(convId.data,req.userId);
+  if(access.error)return fail(res,access.error,access.message);
+
+  const {data,error}=await supabase
+    .from('direct_messages')
+    .insert({conversation_id:convId.data,sender_id:req.userId,body:parsed.data.body,kind:'message'})
+    .select('id,conversation_id,sender_id,body,kind,created_at')
+    .single();
+  if(error){
+    if(isMissingTableError(error)){
+      const {data:prof}=await supabase.from('profiles').select('username').eq('id',req.userId).maybeSingle();
+      const entry=pushMemoryDirectMessage(convId.data,{
+        id:crypto.randomUUID(),
+        conversation_id:convId.data,
+        sender_id:req.userId,
+        senderName:prof?.username||'Member',
+        body:parsed.data.body,
+        kind:'message',
+        created_at:new Date().toISOString()
+      });
+      const [formatted]=await formatDirectMessages([entry]);
+      return res.status(201).json({message:formatted,persisted:false});
+    }
+    throw error;
+  }
+  const [formatted]=await formatDirectMessages([data]);
+  res.status(201).json({message:formatted,persisted:true});
+}));
+
+app.post('/api/projects/continue-with-people',auth,asyncRoute(async(req,res)=>{
+  const parsed=z.object({
+    name:z.string().trim().min(1,'Enter a project name.').max(120).default('Next project'),
+    idea:z.string().trim().max(500).default(''),
+    memberIds:z.array(z.string().uuid()).min(1,'Select at least one past teammate.').max(15)
+  }).safeParse(req.body||{});
+  if(!parsed.success)return fail(res,400,parsed.error.issues[0]?.message||'Check the project name, idea, and selected teammates.');
+  if(await currentProject(req.userId))return fail(res,409,'Finish or leave your current active project first.');
+
+  const [workedMap,blocks]=await Promise.all([
+    getWorkedTogetherMap(req.userId),
+    loadBlockRelations(req.userId)
+  ]);
+  const selectedIds=[...new Set(parsed.data.memberIds.filter(id=>id&&id!==req.userId))];
+  if(!selectedIds.length)return fail(res,400,'Select at least one past teammate.');
+
+  const carryIds=[];
+  const busyNames=[];
+  for(const pid of selectedIds){
+    if(!workedMap.has(pid)){
+      return fail(res,403,'You can only continue directly with people you have worked with on a past project.');
+    }
+    if(blocks.eitherBlocked.has(pid)){
+      return fail(res,403,'Cannot start a team with a blocked user.');
+    }
+    if(await currentProject(pid)){
+      const [p]=await publicProfiles([pid]);
+      busyNames.push(p?.username||'a teammate');
+    }else{
+      carryIds.push(pid);
+    }
+  }
+  if(!carryIds.length){
+    return fail(res,409,`${busyNames.join(', ')} ${busyNames.length===1?'is':'are'} currently on another active project.`);
+  }
+
+  const allIds=[req.userId,...carryIds];
+  const {data:next,error:e}=await supabase
+    .from('projects')
+    .insert({name:parsed.data.name,idea:parsed.data.idea,created_by:req.userId})
+    .select()
+    .single();
+  if(e)throw e;
+  await supabase.from('project_members').insert(allIds.map(pid=>({project_id:next.id,profile_id:pid})));
+  const synced=(await syncTeamSnapshot(next.id).catch(()=>null))||next;
+  const names=(synced.members||[]).map(m=>m.username).filter(Boolean);
+  await postProjectSystemMessage(
+    next.id,
+    names.length?`${names.join(', ')} started a new project together!`:'New project started.'
+  );
+  res.status(201).json(synced.members?redactTeamForViewer(synced,req.userId):next);
+}));
+
 app.post('/api/projects/:id/continue',auth,asyncRoute(async(req,res)=>{
   const projectId=z.string().uuid().safeParse(req.params.id);
   if(!projectId.success)return fail(res,400,'Invalid project ID.');
   const parsed=z.object({
     name:z.string().trim().min(1).max(120).default('Next project'),
-    idea:z.string().trim().max(500).default('')
+    idea:z.string().trim().max(500).default(''),
+    memberIds:z.array(z.string().uuid()).max(20).optional()
   }).safeParse(req.body||{});
   if(!parsed.success)return fail(res,400,'Check the project name and idea fields.');
   if(await currentProject(req.userId))return fail(res,409,'Finish or leave your current active project first.');
   const {data:old,error}=await supabase
     .from('projects')
-    .select('*,project_members(profile_id,left_at)')
+    .select('id,name,idea,status')
     .eq('id',projectId.data)
     .in('status',['completed','dissolved'])
     .maybeSingle();
   if(error)throw error;
-  const finalMembers=(old?.project_members||[]).filter(x=>x.left_at===null);
-  if(!old||!finalMembers.some(x=>x.profile_id===req.userId)){
-    return fail(res,403,'Only members who stayed until the project closed can continue the group.');
+  if(!old)return fail(res,404,'Completed or dissolved project not found.');
+
+  const memberRows=await loadProjectMemberRows([projectId.data]);
+  const myRow=memberRows.find(r=>r.profile_id===req.userId);
+  if(!myRow||myRow.left_reason==='kicked'){
+    return fail(res,403,'Only members who worked on this project can continue with the group.');
   }
-  // Only carry over final members who are currently free
-  const carryIds=[];
-  for(const m of finalMembers){
-    if(m.profile_id===req.userId||!(await currentProject(m.profile_id))){
-      carryIds.push(m.profile_id);
+
+  const blocks=await loadBlockRelations(req.userId);
+  const eligibleRows=memberRows.filter(
+    r=>r.profile_id!==req.userId&&r.left_reason!=='kicked'&&!blocks.eitherBlocked.has(r.profile_id)
+  );
+  const requestedSet=Array.isArray(parsed.data.memberIds)&&parsed.data.memberIds.length
+    ? new Set(parsed.data.memberIds)
+    : null;
+  const candidateIds=eligibleRows
+    .map(r=>r.profile_id)
+    .filter(pid=>!requestedSet||requestedSet.has(pid));
+
+  const carryIds=[req.userId];
+  for(const pid of candidateIds){
+    if(!(await currentProject(pid))){
+      carryIds.push(pid);
     }
   }
+  if(carryIds.length<2){
+    return fail(res,409,'None of the selected teammates from that project are currently available (they may be in an active project or blocked).');
+  }
+
   const {data:next,error:e}=await supabase
     .from('projects')
     .insert({name:parsed.data.name,idea:parsed.data.idea,created_by:req.userId})
@@ -2950,8 +3576,13 @@ app.post('/api/projects/:id/continue',auth,asyncRoute(async(req,res)=>{
     .single();
   if(e)throw e;
   await supabase.from('project_members').insert(carryIds.map(pid=>({project_id:next.id,profile_id:pid})));
-  await syncTeamSnapshot(next.id).catch(()=>{});
-  res.status(201).json(next);
+  const synced=(await syncTeamSnapshot(next.id).catch(()=>null))||next;
+  const names=(synced.members||[]).map(m=>m.username).filter(Boolean);
+  await postProjectSystemMessage(
+    next.id,
+    names.length?`${names.join(', ')} continued together in a new project!`:'Continued project created.'
+  );
+  res.status(201).json(synced.members?redactTeamForViewer(synced,req.userId):next);
 }));
 
 app.post('/api/projects/:id/ratings',auth,asyncRoute(async(req,res)=>{

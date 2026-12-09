@@ -113,7 +113,7 @@ create table if not exists public.user_chat_keys (
 );
 
 create table if not exists public.chat_room_keys (
-  room_type text not null check (room_type in ('project','invite')),
+  room_type text not null check (room_type in ('project','invite','direct')),
   room_id uuid not null,
   recipient_id uuid not null references public.profiles(id) on delete cascade,
   key_version integer not null check (key_version >= 1),
@@ -176,6 +176,36 @@ create table if not exists public.reports (
   check(reporter_id <> reported_id)
 );
 
+create table if not exists public.user_blocks (
+  blocker_id uuid not null references public.profiles(id) on delete cascade,
+  blocked_id uuid not null references public.profiles(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (blocker_id, blocked_id),
+  check (blocker_id <> blocked_id)
+);
+create index if not exists user_blocks_blocked on public.user_blocks(blocked_id);
+
+create table if not exists public.direct_conversations (
+  id uuid primary key default gen_random_uuid(),
+  user_a uuid not null references public.profiles(id) on delete cascade,
+  user_b uuid not null references public.profiles(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  unique (user_a, user_b),
+  check (user_a < user_b)
+);
+create index if not exists direct_conversations_user_a on public.direct_conversations(user_a);
+create index if not exists direct_conversations_user_b on public.direct_conversations(user_b);
+
+create table if not exists public.direct_messages (
+  id uuid primary key default gen_random_uuid(),
+  conversation_id uuid not null references public.direct_conversations(id) on delete cascade,
+  sender_id uuid references public.profiles(id) on delete set null,
+  body text not null check (char_length(trim(body)) between 1 and 12000),
+  kind text not null default 'message' check (kind in ('message','system')),
+  created_at timestamptz not null default now()
+);
+create index if not exists direct_messages_conv_created on public.direct_messages(conversation_id, created_at asc);
+
 -- The API uses SUPABASE_SERVICE_ROLE_KEY server-side and enforces access in Node.
 -- Never put the service key in Vite/client variables. Keep RLS enabled for any direct client use.
 alter table public.profiles enable row level security;
@@ -195,6 +225,9 @@ alter table public.project_kick_proposals enable row level security;
 alter table public.project_kick_votes enable row level security;
 alter table public.project_ratings enable row level security;
 alter table public.reports enable row level security;
+alter table public.user_blocks enable row level security;
+alter table public.direct_conversations enable row level security;
+alter table public.direct_messages enable row level security;
 
 -- Initial rating is the average of self-assessed skill ratings until teammate ratings have been received from 3 distinct projects; then average each rated project's teammate scores.
 create or replace function public.refresh_profile_rating(target uuid)
