@@ -1605,6 +1605,7 @@ export default function App(){
    idea:raw.idea||'',
    source:raw.source||'search',
    projectId:raw.project_id||null,
+   approvedProposal:Boolean(raw.approvedProposal),
    status:raw.status||'pending',
    createdAt:raw.created_at||null,
    respondedAt:raw.responded_at||null
@@ -2231,7 +2232,7 @@ export default function App(){
          skills:[],
          requirements:[]
         });
-     return {id:r.id,person:cand,teamFit:r.teamFit||null};
+     return {id:r.id,origin:r.origin||'applicant',person:cand,teamFit:r.teamFit||null};
     });
     votes=Object.fromEntries((rows||[]).map(r=>[r.id,Object.fromEntries((r.votes||[]).map(v=>[v.voter_id,v.approve]))]));
    }catch{}
@@ -3555,10 +3556,9 @@ export default function App(){
    id:m.id||`inv-demo-${idx}`,
    senderId:m.senderId||(m.from===user?.username?user?.id:null),
    senderName:m.senderName||m.from||'Member',
+   senderAvatarUrl:m.senderAvatarUrl||m.avatar_url||null,
    body:m.decryptedPlaintext??m.body??m.text??'',
    encrypted:Boolean(m.encrypted),
-   senderAvatarUrl:m.senderAvatarUrl||m.avatar_url||null,
-   body:m.body??m.text??'',
    kind:m.kind||(m.from==='ProjectCrew'?'system':'message'),
    createdAt:m.createdAt||null
   }));
@@ -3571,6 +3571,7 @@ export default function App(){
    id:m.id||`dir-demo-${idx}`,
    senderId:m.senderId||(m.from===user?.username?user?.id:null),
    senderName:m.senderName||m.from||'Member',
+   senderAvatarUrl:m.senderAvatarUrl||m.avatar_url||null,
    body:m.decryptedPlaintext??m.body??m.text??'',
    encrypted:Boolean(m.encrypted),
    kind:m.kind||(m.from==='ProjectCrew'?'system':'message'),
@@ -3811,7 +3812,6 @@ export default function App(){
    senderName:user.username,
    senderAvatarUrl:user.avatar_url||null,
    from:user.username,
-   senderName:user.username,
    body,
    text:body,
    decryptedPlaintext:body,
@@ -4366,6 +4366,17 @@ export default function App(){
    if(token){
     const res=await api('/projects/'+project.id+'/nominate',{method:'POST',token,body:{candidateId:candidate.id}});
     projectSyncEpochRef.current+=1;
+    if(res?.outcome==='invited'){
+     if(res.invite){
+      const mappedInv=mapServerInvite(res.invite,user);
+      setInbox(prev=>[mappedInv,...prev.filter(x=>x.id!==mappedInv.id)]);
+     }
+     loadProjectMessages(project.id,token,true);
+     loadAvailablePeople(token,true,{includeTeamFit:true});
+     setModal('');
+     notify(`Majority approved! Team invitation sent to ${candidate.username}.`);
+     return;
+    }
     if(res?.outcome==='approved'){
      const nextMembers=res.team?.members?.length
       ? normalizeTeamMembers(res.team.members)
@@ -4382,7 +4393,7 @@ export default function App(){
      return;
     }
     const jr=res?.request;
-    const reqEntry={id:jr?.id||crypto.randomUUID(),person:normalizePerson(res?.candidate||candidate)};
+    const reqEntry={id:jr?.id||crypto.randomUUID(),origin:'proposal',person:normalizePerson(res?.candidate||candidate)};
     const initialVotes=res?.votes||{[user.id]:true};
     setProjects(prev=>prev.map(p=>p.id!==project.id?p:{
      ...p,
@@ -4391,7 +4402,7 @@ export default function App(){
     }));
     loadProjectMessages(project.id,token,true);
     const needed=res?.tally?.needed||(Math.floor(project.members.length/2)+1);
-    notify(`Proposed ${candidate.username} for vote (your Yes vote is recorded — needs ${needed} yes).`);
+    notify(`Proposed ${candidate.username} for vote (your Yes vote is recorded — needs ${needed} yes to send invite).`);
     return;
    }
    // Demo mode validation
@@ -4403,22 +4414,36 @@ export default function App(){
    const total=project.members.length;
    const needed=Math.floor(total/2)+1;
    if(1>=needed){
-    const nextMembers=[...project.members,normalizePerson(candidate)];
-    setProjects(prev=>prev.map(p=>p.id!==project.id?p:{...p,members:nextMembers,teamProfile:computeTeamProfile(nextMembers)}));
-    appendDemoProjectSystemMessage(project.id,`${candidate.username} joined the team by vote. Team roles updated.`);
+    const demoInvite={
+     id:crypto.randomUUID(),
+     senderId:user.id,
+     sender:user.username,
+     senderProfile:user,
+     recipientId:candidate.id,
+     recipient:candidate.username,
+     recipientProfile:normalizePerson(candidate),
+     idea:`Team proposal approved (1/${total} yes) to invite you to "${project.name}": ${project.idea}`.slice(0,500),
+     source:'team',
+     projectId:project.id,
+     approvedProposal:true,
+     status:'pending',
+     createdAt:new Date().toISOString()
+    };
+    setInbox(prev=>[demoInvite,...prev]);
+    appendDemoProjectSystemMessage(project.id,`Majority approved inviting ${candidate.username} — a team invitation has been sent.`);
     setModal('');
-    notify(`${candidate.username} joined the team.`);
+    notify(`Majority approved! Team invitation sent to ${candidate.username}.`);
     return;
    }
    const reqId=crypto.randomUUID();
-   const reqEntry={id:reqId,person:normalizePerson(candidate)};
+   const reqEntry={id:reqId,origin:'proposal',person:normalizePerson(candidate)};
    setProjects(prev=>prev.map(p=>p.id!==project.id?p:{
     ...p,
     joinRequests:[...(p.joinRequests||[]),reqEntry],
     votes:{...(p.votes||{}),[reqId]:{[user.id]:true}}
    }));
-   appendDemoProjectSystemMessage(project.id,`${user.username} proposed adding ${candidate.username} by team vote.`);
-   notify(`Proposed ${candidate.username} for team vote (1/${needed} yes).`);
+   appendDemoProjectSystemMessage(project.id,`${user.username} proposed inviting ${candidate.username} by team vote.`);
+   notify(`Proposed ${candidate.username} for team vote (1/${needed} yes to send invite).`);
   }catch(err){
    notify(err.message||'Could not propose this member.');
   }finally{
@@ -4452,6 +4477,7 @@ export default function App(){
  const applyDemoVote=(requestId,voterId,approve)=>{
   if(!project)return;
   let toastText='';
+  let createdProposalInvite=null;
   setProjects(prev=>prev.map(p=>{
    if(p.id!==project.id)return p;
    const votes={...(p.votes||{})};
@@ -4465,8 +4491,32 @@ export default function App(){
    const needed=Math.floor(total/2)+1;
    const yes=activeEntries.filter(([,v])=>v).length;
    if(yes>=needed){
-    const nextMembers=[...p.members,jr.person];
     delete votes[requestId];
+    if(jr.origin==='proposal'){
+     toastText=`Majority approved inviting ${jr.person.username} (${yes}/${total} yes) — a team invitation has been sent.`;
+     createdProposalInvite={
+      id:crypto.randomUUID(),
+      senderId:user.id,
+      sender:user.username,
+      senderProfile:user,
+      recipientId:jr.person.id,
+      recipient:jr.person.username,
+      recipientProfile:jr.person,
+      idea:`Team proposal approved (${yes}/${total} yes) to invite you to "${p.name}": ${p.idea}`.slice(0,500),
+      source:'team',
+      projectId:p.id,
+      approvedProposal:true,
+      status:'pending',
+      createdAt:new Date().toISOString()
+     };
+     appendDemoProjectSystemMessage(p.id,toastText);
+     return {
+      ...p,
+      joinRequests:p.joinRequests.filter(x=>x.id!==requestId),
+      votes
+     };
+    }
+    const nextMembers=[...p.members,jr.person];
     toastText=`${jr.person.username} joined the team by majority vote (${yes}/${total} yes). Team roles updated.`;
     appendDemoProjectSystemMessage(p.id,toastText);
     return {
@@ -4490,6 +4540,9 @@ export default function App(){
    toastText=`Vote recorded (${yes}/${needed} yes needed · ${activeEntries.length}/${total} voted).`;
    return {...p,votes};
   }));
+  if(createdProposalInvite){
+   setInbox(prev=>[createdProposalInvite,...prev]);
+  }
   if(toastText)notify(toastText);
  };
 
@@ -4504,7 +4557,24 @@ export default function App(){
   try{
    const result=await api('/projects/'+project.id+'/join-requests/'+requestId+'/vote',{method:'POST',token,body:{approve}});
    projectSyncEpochRef.current+=1;
-   if(result?.outcome==='approved'){
+   if(result?.outcome==='invited'){
+    setProjects(prev=>prev.map(p=>{
+     if(p.id!==project.id)return p;
+     const nextVotes={...(p.votes||{})};
+     delete nextVotes[requestId];
+     return {
+      ...p,
+      joinRequests:(p.joinRequests||[]).filter(x=>x.id!==requestId),
+      votes:nextVotes
+     };
+    }));
+    if(result.invite){
+     const mappedInv=mapServerInvite(result.invite,user);
+     setInbox(prev=>[mappedInv,...prev.filter(x=>x.id!==mappedInv.id)]);
+    }
+    loadProjectMessages(project.id,token,true);
+    notify(`Majority approved! Team invitation sent to ${result.candidate?.username||'candidate'}.`);
+   }else if(result?.outcome==='approved'){
     const winner=result.selected;
     const updatedTeam=result.team;
     setProjects(prev=>prev.map(p=>{
@@ -4543,7 +4613,7 @@ export default function App(){
      return {...p,joinRequests:(p.joinRequests||[]).filter(x=>x.id!==requestId),votes:nextVotes};
     }));
     loadProjectMessages(project.id,token,true);
-    notify(`${result.candidate?.username||'That candidate'} already joined another active project.`);
+    notify(`${result.candidate?.username||'That candidate'} is unavailable or blocked.`);
    }else{
     setProjects(prev=>prev.map(p=>{
      if(p.id!==project.id)return p;
@@ -4565,7 +4635,7 @@ export default function App(){
  const addDemoJoinRequest=()=>{
   const candidate=available.find(p=>!project.members.some(m=>m.id===p.id)&&!(project.joinRequests||[]).some(j=>j.person?.id===p.id));
   if(!candidate)return notify('No available sample members remain.');
-  const request={id:crypto.randomUUID(),person:candidate};
+  const request={id:crypto.randomUUID(),origin:'applicant',person:candidate};
   setProjects(prev=>prev.map(p=>p.id===project.id?{...p,joinRequests:[...(p.joinRequests||[]),request]}:p));
   appendDemoProjectSystemMessage(project.id,`${candidate.username} asked to join the team. Vote in My project.`);
  };
@@ -4725,8 +4795,7 @@ export default function App(){
      ))}
     </nav>
     <div className="sidebar-user">
-     <button type="button" className="avatar" title="My profile" onClick={()=>user.profileComplete&&navigateTo('profile')}>{user.username.slice(0,2).toUpperCase()}</button>
-     <button type="button" className="avatar-btn" title="Open your profile" onClick={()=>user.profileComplete&&setView('profile')}>
+     <button type="button" className="avatar-btn" title="Open your profile" onClick={()=>user.profileComplete&&navigateTo('profile')}>
       <UserAvatar person={user} className="avatar"/>
      </button>
      <div>
@@ -5151,7 +5220,7 @@ export default function App(){
          const otherProfile=(isReceived?inv.senderProfile:inv.recipientProfile)||personById(otherId);
          const isPending=inv.status==='pending';
          const statusLabel=INVITE_STATUS_LABELS[inv.status]||inv.status;
-         const sourceLabel=INVITE_SOURCE_LABELS[inv.source]||'Direct';
+         const sourceLabel=inv.approvedProposal?'Approved team proposal':(INVITE_SOURCE_LABELS[inv.source]||'Direct');
          return (
           <article className={`panel invite-row-card status-${inv.status}`} key={inv.id}>
            <div className="invite-row-top">
@@ -5206,7 +5275,7 @@ export default function App(){
                <button type="button" className="button ghost small" disabled={respondingId===inv.id} onClick={()=>respond(inv,'pass')}>Pass</button>
                <button type="button" className="button light small" disabled={respondingId===inv.id} onClick={()=>respond(inv,'chat')}>Chat first</button>
                <button type="button" className="button small" disabled={respondingId===inv.id} onClick={()=>respond(inv,'accept')}>
-                {respondingId===inv.id?'Saving...':(inv.projectId?'Request to join':'Accept & start')}
+                {respondingId===inv.id?'Saving...':(inv.projectId?(inv.approvedProposal?'Accept & join team':'Request to join'):'Accept & start')}
                </button>
               </>
              )}
@@ -5222,7 +5291,7 @@ export default function App(){
                 <>
                  <button type="button" className="button ghost small" disabled={respondingId===inv.id} onClick={()=>respond(inv,'pass')}>Pass</button>
                  <button type="button" className="button small" disabled={respondingId===inv.id} onClick={()=>respond(inv,'accept')}>
-                  {respondingId===inv.id?'Saving...':(inv.projectId?'Request to join':'Accept & start')}
+                  {respondingId===inv.id?'Saving...':(inv.projectId?(inv.approvedProposal?'Accept & join team':'Request to join'):'Accept & start')}
                  </button>
                 </>
                )}
@@ -5748,12 +5817,22 @@ export default function App(){
 
                {candMatch?.eligible&&(
                 <div className="vote-fit-strip">
+                 <span className={`match-type-badge ${j.origin==='proposal'?'opt':'req'}`}>
+                  {j.origin==='proposal'?'Team proposal · sends invite':'Join request · joins on Yes'}
+                 </span>
                  <span className={`match-type-badge ${candMatch.fillsRequired?'req':'opt'}`}>
                   {candMatch.fillsRequired?'Fills required role':'Fills optional role'}
                  </span>
                  <small>
                   {candMatchedRoles.slice(0,3).join(', ')}
                  </small>
+                </div>
+               )}
+               {!candMatch?.eligible&&(
+                <div className="vote-fit-strip">
+                 <span className={`match-type-badge ${j.origin==='proposal'?'opt':'req'}`}>
+                  {j.origin==='proposal'?'Team proposal · sends invite':'Join request · joins on Yes'}
+                 </span>
                 </div>
                )}
 
@@ -5827,7 +5906,7 @@ export default function App(){
            </div>
           )}
          {!token&&<button type="button" className="button ghost small" onClick={addDemoJoinRequest}>Add a sample join request</button>}
-         <p className="muted tiny">Once <b>{neededYes}</b> {neededYes===1?'member votes':'members vote'} yes, the candidate joins automatically and the team's combined roles refresh. If everyone votes without a majority, the vote closes.</p>
+         <p className="muted tiny">Once <b>{neededYes}</b> {neededYes===1?'member votes':'members vote'} yes, join requests add the person directly while team proposals send them a team invitation. If everyone votes without a majority, the vote closes.</p>
         </section>
        </div>
 
@@ -5844,45 +5923,6 @@ export default function App(){
               <span className={`e2ee-pill${needsUnlock?' locked':projMeta?.missingPublicKeyNames?.length?' warn':''}`} title={e2eeFingerprint?`Key fingerprint: ${e2eeFingerprint}`:'ECDH P-256 + AES-256-GCM'}>
                {needsUnlock?'🔑 Key locked':projMeta?.keyVersion?`🔒 End-to-end encrypted · v${projMeta.keyVersion}`:'🔒 End-to-end encrypted'}
               </span>
-        <div className="chat-head">
-         <div>
-          <h2>Active project chat</h2>
-          <small>{project.members.map(m=>m.username).join(', ')}  ·  {totalMembers} {totalMembers===1?'member':'members'}</small>
-         </div>
-         <div className="actions">
-          {token&&(
-           <button type="button" className="button ghost small" disabled={chatLoading} onClick={()=>loadProjectMessages(project.id,token,false)}>
-            {chatLoading?'Loading...':'Refresh'}
-           </button>
-          )}
-          <button type="button" className="button light small" onClick={openProjectChat}>Full view</button>
-         </div>
-        </div>
-        {chatError&&<div className="chat-error-bar">{chatError}</div>}
-        <div className="chat-log inline-chat-log" ref={inlineChatLogRef}>
-         {chatLoading&&!activeProjectMessages.length?(
-          <div className="chat-empty-state">Loading project messages...</div>
-         ):activeProjectMessages.length?(
-          activeProjectMessages.map(m=>{
-           if(m.kind==='system'){
-            return (
-             <div className="chat-system-pill" key={m.id}>
-              <span>{m.body}</span>
-              {m.createdAt&&<time>{formatChatTime(m.createdAt)}</time>}
-             </div>
-            );
-           }
-           const isMine=(m.senderId&&m.senderId===user.id)||m.senderName===user.username;
-           const senderAvatar=m.senderAvatarUrl||m.avatar_url||project.members.find(mb=>mb.id===m.senderId||mb.username===m.senderName)?.avatar_url||null;
-           return (
-            <div className={isMine?'chat-row mine':'chat-row'} key={m.id}>
-             {!isMine&&<UserAvatar name={m.senderName||'M'} avatarUrl={senderAvatar} className="chat-avatar"/>}
-             <div className={isMine?'bubble mine':'bubble'}>
-              <div className="bubble-meta">
-               <b>{isMine?'You':m.senderName}</b>
-               {m.createdAt&&<time>{formatChatTime(m.createdAt)}</time>}
-              </div>
-              <p>{m.body}</p>
              </div>
              <small>{project.members.map(m=>m.username).join(', ')}  ·  {totalMembers} {totalMembers===1?'member':'members'}</small>
             </div>
@@ -5936,9 +5976,10 @@ export default function App(){
                );
               }
               const isMine=(m.senderId&&m.senderId===user.id)||m.senderName===user.username;
+              const senderAvatar=m.senderAvatarUrl||m.avatar_url||project.members.find(mb=>mb.id===m.senderId||mb.username===m.senderName)?.avatar_url||null;
               return (
                <div className={isMine?'chat-row mine':'chat-row'} key={m.id}>
-                {!isMine&&<span className="chat-avatar">{(m.senderName||'M').slice(0,2).toUpperCase()}</span>}
+                {!isMine&&<UserAvatar name={m.senderName||'M'} avatarUrl={senderAvatar} className="chat-avatar"/>}
                 <div className={isMine?'bubble mine':'bubble'}>
                  <div className="bubble-meta">
                   <b>{isMine?'You':m.senderName}</b>
@@ -6156,7 +6197,7 @@ export default function App(){
                disabled={respondingId===linkedInvite.id}
                onClick={()=>respond(linkedInvite,'accept')}
               >
-               {respondingId===linkedInvite.id?'Working...':(linkedInvite.projectId?'Request to join':'Accept & start')}
+               {respondingId===linkedInvite.id?'Working...':(linkedInvite.projectId?(linkedInvite.approvedProposal?'Accept & join team':'Request to join'):'Accept & start')}
               </button>
              </div>
             )}
@@ -6377,7 +6418,7 @@ export default function App(){
            <article className="panel teammate-card" key={tm.id}>
             <div className="personhead">
              <button type="button" className="personid" onClick={()=>openProfile(tm)}>
-              <span className="avatar">{tm.username.slice(0,2).toUpperCase()}</span>
+              <UserAvatar person={tm} className="avatar"/>
               <div>
                <b className="person-name-row">{tm.username} {tmNewcomer&&<NewcomerBadge/>}</b>
                <span>
@@ -6863,8 +6904,8 @@ export default function App(){
 
    {modal==='nominate'&&project&&(
     <Modal onClose={()=>setModal('')}>
-     <h2>Propose someone to add by vote</h2>
-     <p>Pick an available member to put up for a majority team vote ({Math.floor(project.members.length/2)+1} of {project.members.length} yes needed). Your Yes vote is counted automatically.</p>
+     <h2>Propose someone to invite by vote</h2>
+     <p>Pick an available member to put up for a majority team vote ({Math.floor(project.members.length/2)+1} of {project.members.length} yes needed). If approved, they will receive a team invitation. Your Yes vote is counted automatically.</p>
      <div className="nominate-controls">
       <input
        value={nominateQuery}
@@ -6977,7 +7018,7 @@ export default function App(){
             });
            }}
           />
-          <span className="person-avatar vote-avatar">{opt.username.slice(0,2).toUpperCase()}</span>
+          <UserAvatar person={opt} className="person-avatar vote-avatar"/>
           <span className="member-row-copy">
            <b className="person-name-row">{opt.username} {optNewcomer&&<NewcomerBadge/>}</b>
            <small>

@@ -144,6 +144,9 @@ const memoryRoomMinKeyVersion=new Map();
 const memoryCloseVotes=new Map();
 const memoryKickProposals=new Map();
 const memoryLeftReasons=new Map();
+const memoryJoinRequestMeta=new Map();
+const memoryJoinRequestMetaByPair=new Map();
+const memoryApprovedProposalInvites=new Set();
 const MAX_MEMORY_PROJECTS=200;
 const MAX_MEMORY_MESSAGES_PER_PROJECT=500;
 const MAX_MEMORY_LEFT_REASONS=1000;
@@ -155,6 +158,35 @@ function trimMap(map,maxSize){
     if(oldest===undefined)break;
     map.delete(oldest);
   }
+}
+
+function recordJoinRequestMeta(requestId,projectId,candidateId,origin,proposedBy=null){
+  const meta={origin:origin==='proposal'?'proposal':'applicant',proposedBy:proposedBy||null};
+  if(requestId){
+    trimMap(memoryJoinRequestMeta,MAX_MEMORY_LEFT_REASONS);
+    memoryJoinRequestMeta.set(requestId,meta);
+  }
+  if(projectId&&candidateId){
+    trimMap(memoryJoinRequestMetaByPair,MAX_MEMORY_LEFT_REASONS);
+    memoryJoinRequestMetaByPair.set(`${projectId}:${candidateId}`,meta);
+  }
+}
+
+function resolveJoinRequestOrigin(reqRow,projectId){
+  if(reqRow?.origin==='proposal'||reqRow?.origin==='applicant')return reqRow.origin;
+  const byId=reqRow?.id?memoryJoinRequestMeta.get(reqRow.id):null;
+  if(byId?.origin)return byId.origin;
+  const byPair=reqRow?.candidate_id?memoryJoinRequestMetaByPair.get(`${projectId}:${reqRow.candidate_id}`):null;
+  if(byPair?.origin)return byPair.origin;
+  return 'applicant';
+}
+
+function resolveJoinRequestProposer(reqRow,projectId){
+  if(reqRow?.proposed_by)return reqRow.proposed_by;
+  const byId=reqRow?.id?memoryJoinRequestMeta.get(reqRow.id):null;
+  if(byId?.proposedBy)return byId.proposedBy;
+  const byPair=reqRow?.candidate_id?memoryJoinRequestMetaByPair.get(`${projectId}:${reqRow.candidate_id}`):null;
+  return byPair?.proposedBy||null;
 }
 
 function recordMemoryLeftReason(projectId,profileId,reason){
@@ -629,22 +661,27 @@ function pushMemoryInviteMessage(inviteId,entry){
   return entry;
 }
 
-async function formatInviteMessages(rows){
+async function formatInviteMessages(rows,requesterId=null){
   const list=Array.isArray(rows)?rows:[];
   const senderIds=[...new Set(list.map(r=>r.sender_id).filter(Boolean))];
   let nameById=new Map();
+  let avatarById=new Map();
   if(senderIds.length){
-    const {data:profs}=await supabase
-      .from('profiles')
-      .select('id,username')
-      .in('id',senderIds);
-    nameById=new Map((profs||[]).map(p=>[p.id,p.username]));
+    const profRows=await selectProfileRowsByIds(senderIds);
+    nameById=new Map(profRows.map(p=>[p.id,p.username]));
+    const withAvatars=await attachVisibleAvatars(
+      profRows.map(p=>({id:p.id,avatar_url:null,avatar_visibility:normalizeAvatarVisibility(p.avatar_visibility),_rawAvatarPath:p.avatar_url||null})),
+      requesterId
+    );
+    avatarById=new Map(withAvatars.map(p=>[p.id,p.avatar_url||null]));
   }
   return list.map(r=>({
     id:r.id,
     inviteId:r.invite_id,
     senderId:r.sender_id||null,
     senderName:r.kind==='system'?'ProjectCrew':(r.senderName||nameById.get(r.sender_id)||'Member'),
+    senderAvatarUrl:r.kind==='system'?null:(r.sender_id?(avatarById.get(r.sender_id)||null):null),
+    avatar_url:r.kind==='system'?null:(r.sender_id?(avatarById.get(r.sender_id)||null):null),
     body:r.body,
     kind:r.kind==='system'?'system':'message',
     createdAt:r.created_at
@@ -1030,22 +1067,27 @@ function pushMemoryDirectMessage(conversationId,entry){
   return entry;
 }
 
-async function formatDirectMessages(rows){
+async function formatDirectMessages(rows,requesterId=null){
   const list=Array.isArray(rows)?rows:[];
   const senderIds=[...new Set(list.map(r=>r.sender_id).filter(Boolean))];
   let nameById=new Map();
+  let avatarById=new Map();
   if(senderIds.length){
-    const {data:profs}=await supabase
-      .from('profiles')
-      .select('id,username')
-      .in('id',senderIds);
-    nameById=new Map((profs||[]).map(p=>[p.id,p.username]));
+    const profRows=await selectProfileRowsByIds(senderIds);
+    nameById=new Map(profRows.map(p=>[p.id,p.username]));
+    const withAvatars=await attachVisibleAvatars(
+      profRows.map(p=>({id:p.id,avatar_url:null,avatar_visibility:normalizeAvatarVisibility(p.avatar_visibility),_rawAvatarPath:p.avatar_url||null})),
+      requesterId
+    );
+    avatarById=new Map(withAvatars.map(p=>[p.id,p.avatar_url||null]));
   }
   return list.map(r=>({
     id:r.id,
     conversationId:r.conversation_id,
     senderId:r.sender_id||null,
     senderName:r.kind==='system'?'ProjectCrew':(r.senderName||nameById.get(r.sender_id)||'Member'),
+    senderAvatarUrl:r.kind==='system'?null:(r.sender_id?(avatarById.get(r.sender_id)||null):null),
+    avatar_url:r.kind==='system'?null:(r.sender_id?(avatarById.get(r.sender_id)||null):null),
     body:r.body,
     kind:r.kind==='system'?'system':'message',
     createdAt:r.created_at
@@ -1132,6 +1174,79 @@ async function requireActiveProjectMember(projectId,userId,{requireActiveProject
   return {project:proj};
 }
 
+async function upsertJoinRequestRow({projectId,candidateId,origin='applicant',proposedBy=null}){
+  let res=await supabase
+    .from('join_requests')
+    .upsert(
+      {project_id:projectId,candidate_id:candidateId,status:'voting',origin,proposed_by:proposedBy||null},
+      {onConflict:'project_id,candidate_id'}
+    )
+    .select('id,project_id,candidate_id,status,origin,proposed_by,created_at')
+    .single();
+  if(res.error&&isMissingColumnError(res.error)){
+    res=await supabase
+      .from('join_requests')
+      .upsert({project_id:projectId,candidate_id:candidateId,status:'voting'},{onConflict:'project_id,candidate_id'})
+      .select('id,project_id,candidate_id,status,created_at')
+      .single();
+  }
+  if(res.error)throw res.error;
+  recordJoinRequestMeta(res.data.id,projectId,candidateId,origin,proposedBy);
+  return {
+    ...res.data,
+    origin:resolveJoinRequestOrigin(res.data,projectId),
+    proposed_by:resolveJoinRequestProposer(res.data,projectId)
+  };
+}
+
+async function createApprovedProposalInvite({projectId,candidateId,proposerId,memberIds,yes,total,requesterId}){
+  const {data:proj}=await supabase
+    .from('projects')
+    .select('id,name,idea,status')
+    .eq('id',projectId)
+    .maybeSingle();
+  const senderId=(proposerId&&memberIds.includes(proposerId)&&proposerId!==candidateId)
+    ? proposerId
+    : (memberIds.find(id=>id!==candidateId)||proposerId||requesterId);
+
+  const {data:existingInv}=await supabase
+    .from('invites')
+    .select('*')
+    .eq('project_id',projectId)
+    .eq('recipient_id',candidateId)
+    .in('status',['pending','chat_only'])
+    .order('created_at',{ascending:false})
+    .limit(1)
+    .maybeSingle();
+
+  let invRow=existingInv||null;
+  if(!invRow){
+    const projName=proj?.name||'our project';
+    const projIdea=String(proj?.idea||'').trim();
+    const ideaText=`Team proposal approved (${yes}/${total} yes) to invite you to "${projName}"${projIdea?`: ${projIdea}`:''}`.slice(0,500);
+    const {data:inserted,error:insErr}=await supabase
+      .from('invites')
+      .insert({
+        sender_id:senderId,
+        recipient_id:candidateId,
+        project_id:projectId,
+        idea:ideaText.length>=10?ideaText:`Team invite to join ${projName}`.slice(0,500),
+        source:'team',
+        status:'pending'
+      })
+      .select()
+      .single();
+    if(insErr)throw insErr;
+    invRow=inserted;
+  }
+  if(invRow?.id){
+    memoryApprovedProposalInvites.add(invRow.id);
+    const [enriched]=await enrichInviteRows([invRow],requesterId);
+    return enriched?{...enriched,approvedProposal:true}:{...invRow,approvedProposal:true};
+  }
+  return null;
+}
+
 async function evaluateJoinRequestVote(projectId,requestId,requesterId=null){
   const {data:members,error:me}=await supabase
     .from('project_members')
@@ -1144,17 +1259,28 @@ async function evaluateJoinRequestVote(projectId,requestId,requesterId=null){
   const total=memberIds.length;
   const needed=Math.floor(total/2)+1;
 
-  const {data:request,error:re}=await supabase
+  let reqRes=await supabase
     .from('join_requests')
-    .select('id,project_id,candidate_id,status,votes:join_votes(voter_id,approve)')
+    .select('id,project_id,candidate_id,status,origin,proposed_by,votes:join_votes(voter_id,approve)')
     .eq('id',requestId)
     .eq('project_id',projectId)
     .maybeSingle();
-  if(re)throw re;
+  if(reqRes.error&&isMissingColumnError(reqRes.error)){
+    reqRes=await supabase
+      .from('join_requests')
+      .select('id,project_id,candidate_id,status,votes:join_votes(voter_id,approve)')
+      .eq('id',requestId)
+      .eq('project_id',projectId)
+      .maybeSingle();
+  }
+  if(reqRes.error)throw reqRes.error;
+  const request=reqRes.data;
   if(!request||request.status!=='voting'){
     return {outcome:'closed',tally:{yes:0,no:0,voted:0,total,needed},votes:{}};
   }
 
+  const origin=resolveJoinRequestOrigin(request,projectId);
+  const proposedBy=resolveJoinRequestProposer(request,projectId);
   const activeVotes=(request.votes||[]).filter(v=>memberSet.has(v.voter_id));
   const yes=activeVotes.filter(v=>v.approve).length;
   const no=activeVotes.filter(v=>!v.approve).length;
@@ -1166,13 +1292,48 @@ async function evaluateJoinRequestVote(projectId,requestId,requesterId=null){
   const candidateName=candidateProfile?.username||'Candidate';
 
   if(total>0&&yes>=needed){
-    // Verify candidate did not join another active project while waiting
-    const busy=await currentProject(request.candidate_id);
+    // Verify candidate did not join another active project or pick up a block while waiting
+    const [busy,candBlocks]=await Promise.all([
+      currentProject(request.candidate_id),
+      loadBlockRelations(request.candidate_id)
+    ]);
     if(busy&&busy.id!==projectId){
       await supabase.from('join_requests').update({status:'not_selected'}).eq('id',request.id);
       await postProjectSystemMessage(projectId,`${candidateName} joined another project before the vote completed.`);
-      return {outcome:'unavailable',candidate:candidateProfile||null,tally,votes:votesMap};
+      return {outcome:'unavailable',origin,candidate:candidateProfile||null,tally,votes:votesMap};
     }
+    if(memberIds.some(mid=>candBlocks.eitherBlocked.has(mid))){
+      await supabase.from('join_requests').update({status:'not_selected'}).eq('id',request.id);
+      await postProjectSystemMessage(projectId,`Vote for ${candidateName} could not complete because of a user block.`);
+      return {outcome:'unavailable',origin,candidate:candidateProfile||null,tally,votes:votesMap};
+    }
+
+    // Team proposals send an invite once the majority vote passes; only direct applicants join immediately
+    if(origin==='proposal'){
+      await supabase.from('join_requests').update({status:'selected'}).eq('id',request.id);
+      const invite=await createApprovedProposalInvite({
+        projectId,
+        candidateId:request.candidate_id,
+        proposerId:proposedBy||requesterId,
+        memberIds,
+        yes,
+        total,
+        requesterId
+      });
+      await postProjectSystemMessage(
+        projectId,
+        `Majority approved inviting ${candidateName} (${yes}/${total} yes) — a team invitation has been sent.`
+      );
+      return {
+        outcome:'invited',
+        origin:'proposal',
+        invite,
+        candidate:candidateProfile||{id:request.candidate_id,username:candidateName},
+        tally,
+        votes:votesMap
+      };
+    }
+
     await supabase.from('join_requests').update({status:'selected'}).eq('id',request.id);
     const rejoinedAt=new Date().toISOString();
     let upRes=await supabase
@@ -1199,6 +1360,7 @@ async function evaluateJoinRequestVote(projectId,requestId,requesterId=null){
     );
     return {
       outcome:'approved',
+      origin:'applicant',
       selected:candidateProfile||{id:request.candidate_id,username:candidateName},
       team:updatedTeam,
       tally,
@@ -1214,6 +1376,7 @@ async function evaluateJoinRequestVote(projectId,requestId,requesterId=null){
     );
     return {
       outcome:'rejected',
+      origin,
       candidate:candidateProfile||{id:request.candidate_id,username:candidateName},
       tally,
       votes:votesMap
@@ -1222,6 +1385,7 @@ async function evaluateJoinRequestVote(projectId,requestId,requesterId=null){
 
   return {
     outcome:'pending',
+    origin,
     candidate:candidateProfile||{id:request.candidate_id,username:candidateName},
     tally,
     votes:votesMap
@@ -2605,13 +2769,68 @@ app.get('/api/people/search',auth,asyncRoute(async(req,res)=>{
 async function enrichInviteRows(rows,viewerId=null){
   if(!rows?.length)return [];
   const profileIds=[...new Set(rows.flatMap(r=>[r.sender_id,r.recipient_id]).filter(Boolean))];
-  const profiles=await publicProfiles(profileIds,viewerId);
+  const teamRows=rows.filter(r=>r.project_id&&(r.status==='pending'||r.status==='chat_only'));
+  const teamProjectIds=[...new Set(teamRows.map(r=>r.project_id))];
+  const teamRecipients=[...new Set(teamRows.map(r=>r.recipient_id))];
+
+  const [profiles,jrRes,memRes]=await Promise.all([
+    publicProfiles(profileIds,viewerId),
+    teamProjectIds.length&&teamRecipients.length
+      ? (async()=>{
+          let q=await supabase
+            .from('join_requests')
+            .select('id,project_id,candidate_id,status,origin')
+            .in('project_id',teamProjectIds)
+            .in('candidate_id',teamRecipients)
+            .eq('status','selected');
+          if(q.error&&isMissingColumnError(q.error)){
+            q=await supabase
+              .from('join_requests')
+              .select('id,project_id,candidate_id,status')
+              .in('project_id',teamProjectIds)
+              .in('candidate_id',teamRecipients)
+              .eq('status','selected');
+          }
+          return q;
+        })()
+      : Promise.resolve({data:[],error:null}),
+    teamProjectIds.length&&teamRecipients.length
+      ? supabase
+          .from('project_members')
+          .select('project_id,profile_id')
+          .in('project_id',teamProjectIds)
+          .in('profile_id',teamRecipients)
+          .is('left_at',null)
+      : Promise.resolve({data:[],error:null})
+  ]);
+
   const byId=new Map(profiles.map(p=>[p.id,redactProfileForViewer(p,viewerId)]));
-  return rows.map(row=>({
-    ...row,
-    senderProfile:byId.get(row.sender_id)||null,
-    recipientProfile:byId.get(row.recipient_id)||null
-  }));
+  const selectedJrMap=new Map((jrRes?.data||[]).map(j=>[`${j.project_id}:${j.candidate_id}`,j]));
+  const activeMemberSet=new Set((memRes?.data||[]).map(m=>`${m.project_id}:${m.profile_id}`));
+
+  return rows.map(row=>{
+    const pairKey=row.project_id?`${row.project_id}:${row.recipient_id}`:'';
+    const jr=pairKey?selectedJrMap.get(pairKey):null;
+    const isApprovedProposal=Boolean(
+      row.project_id&&
+      (row.status==='pending'||row.status==='chat_only')&&
+      (
+        memoryApprovedProposalInvites.has(row.id)||
+        (
+          jr&&
+          jr.status==='selected'&&
+          !activeMemberSet.has(pairKey)&&
+          (jr.origin?jr.origin==='proposal':memoryJoinRequestMetaByPair.get(pairKey)?.origin!=='applicant')
+        )
+      )
+    );
+    return {
+      ...row,
+      approvedProposal:isApprovedProposal,
+      senderProfile:byId.get(row.sender_id)||null,
+      recipientProfile:byId.get(row.recipient_id)||null
+    };
+  });
 }
 
 app.post('/api/invites',auth,asyncRoute(async(req,res)=>{
@@ -2716,59 +2935,134 @@ app.post('/api/invites/:id/respond',auth,asyncRoute(async(req,res)=>{
     return res.json({status:'chat_only',project:null});
   }
   let project=null;
-  if(choice.data==='accept'){
-    if(await currentProject(req.userId))return fail(res,409,'Finish or leave your current project before accepting.');
-    if(invite.project_id){
-      const {data:prevJr}=await supabase
+  let joinedDirectly=false;
+  if(invite.project_id&&(choice.data==='accept'||choice.data==='pass')){
+    let prevJrRes=await supabase
+      .from('join_requests')
+      .select('id,status,origin')
+      .eq('project_id',invite.project_id)
+      .eq('candidate_id',req.userId)
+      .maybeSingle();
+    if(prevJrRes.error&&isMissingColumnError(prevJrRes.error)){
+      prevJrRes=await supabase
         .from('join_requests')
         .select('id,status')
         .eq('project_id',invite.project_id)
         .eq('candidate_id',req.userId)
         .maybeSingle();
-      if(prevJr?.id&&prevJr.status!=='voting'){
-        await supabase.from('join_votes').delete().eq('request_id',prevJr.id);
-      }
-      const {data:jr,error:e}=await supabase
-        .from('join_requests')
-        .upsert({project_id:invite.project_id,candidate_id:req.userId,status:'voting'},{onConflict:'project_id,candidate_id'})
-        .select()
-        .single();
-      if(e)throw e;
-      const [senderProf,recipientProf]=await publicProfiles([invite.sender_id,req.userId],req.userId);
-      // Record the inviting member's automatic Yes vote if still on the team
-      await supabase
-        .from('join_votes')
-        .upsert({request_id:jr.id,voter_id:invite.sender_id,approve:true},{onConflict:'request_id,voter_id'});
-      await postProjectSystemMessage(
-        invite.project_id,
-        `${recipientProf?.username||'A member'} accepted ${senderProf?.username||'a teammate'}'s team invite and entered the team vote queue.`
-      );
-      const outcome=await evaluateJoinRequestVote(invite.project_id,jr.id,req.userId).catch(()=>null);
-      project=outcome?.outcome==='approved'?(outcome.team||{joinRequest:jr}):{joinRequest:jr};
-    }else{
-      if(await currentProject(invite.sender_id))return fail(res,409,'The sender is already working on another project.');
-      const {data:p,error:e}=await supabase
-        .from('projects')
-        .insert({name:`${invite.idea.slice(0,60)}`,idea:invite.idea,created_by:invite.sender_id})
-        .select()
-        .single();
-      if(e)throw e;
-      await supabase.from('project_members').insert([{project_id:p.id,profile_id:invite.sender_id},{project_id:p.id,profile_id:req.userId}]);
-      project=(await syncTeamSnapshot(p.id,req.userId).catch(()=>null))||p;
-      const names=(project.members||[]).map(m=>m.username).filter(Boolean);
-      await postProjectSystemMessage(
-        p.id,
-        names.length>=2
-          ? `${names.join(' and ')} formed the team. Project chat is ready.`
-          : 'Your active project chat is ready.'
-      );
     }
+    const prevJr=prevJrRes.data||null;
+    const pairKey=`${invite.project_id}:${req.userId}`;
+    const isApprovedProposal=Boolean(
+      memoryApprovedProposalInvites.has(invite.id)||
+      (prevJr?.status==='selected'&&(prevJr.origin?prevJr.origin==='proposal':memoryJoinRequestMetaByPair.get(pairKey)?.origin!=='applicant'))
+    );
+
+    if(choice.data==='pass'){
+      if(isApprovedProposal&&prevJr?.id){
+        await supabase.from('join_requests').update({status:'candidate_declined'}).eq('id',prevJr.id);
+        const [recipientProf]=await publicProfiles([req.userId],req.userId);
+        await postProjectSystemMessage(
+          invite.project_id,
+          `${recipientProf?.username||'Candidate'} declined the team proposal invitation.`
+        );
+      }
+      memoryApprovedProposalInvites.delete(invite.id);
+    }else if(choice.data==='accept'){
+      if(await currentProject(req.userId))return fail(res,409,'Finish or leave your current project before accepting.');
+      const [team]=await loadActiveTeams([invite.project_id],req.userId);
+      if(!team)return fail(res,409,'This team project is no longer active.');
+      const blocks=await loadBlockRelations(req.userId);
+      if(team.members.some(m=>blocks.eitherBlocked.has(m.id))){
+        return fail(res,403,'Cannot join this team because a block exists with a current member.');
+      }
+
+      if(isApprovedProposal){
+        const me=await getProfile(req.userId,req.userId);
+        const matchCheck=evaluateTeamMatch(me,team.teamProfile);
+        if(
+          matchCheck.reason==='team_prohibits_user_role'||
+          matchCheck.reason==='user_prohibits_team_required'||
+          matchCheck.reason==='user_prohibits_team_offered'
+        ){
+          return fail(res,409,'Cannot join this team because a role preference or prohibited role now conflicts.');
+        }
+        const joinedAt=new Date().toISOString();
+        let upRes=await supabase
+          .from('project_members')
+          .upsert({project_id:invite.project_id,profile_id:req.userId,joined_at:joinedAt,left_at:null,left_reason:null},{onConflict:'project_id,profile_id'});
+        if(upRes.error&&isMissingColumnError(upRes.error)){
+          upRes=await supabase
+            .from('project_members')
+            .upsert({project_id:invite.project_id,profile_id:req.userId,joined_at:joinedAt,left_at:null},{onConflict:'project_id,profile_id'});
+        }
+        if(upRes.error)throw upRes.error;
+        memoryLeftReasons.delete(pairKey);
+        memoryApprovedProposalInvites.delete(invite.id);
+        await supabase
+          .from('join_requests')
+          .update({status:'not_selected'})
+          .eq('candidate_id',req.userId)
+          .eq('status','voting');
+        project=(await syncTeamSnapshot(invite.project_id,req.userId).catch(()=>null))||team;
+        joinedDirectly=true;
+        await postProjectSystemMessage(
+          invite.project_id,
+          `${me?.username||'New member'} accepted the team's approved invitation and joined the team!`
+        );
+      }else{
+        if(prevJr?.id&&prevJr.status!=='voting'){
+          await supabase.from('join_votes').delete().eq('request_id',prevJr.id);
+        }
+        const jr=await upsertJoinRequestRow({
+          projectId:invite.project_id,
+          candidateId:req.userId,
+          origin:'applicant',
+          proposedBy:null
+        });
+        const [senderProf,recipientProf]=await publicProfiles([invite.sender_id,req.userId],req.userId);
+        // Record the inviting member's automatic Yes vote if still on the team
+        await supabase
+          .from('join_votes')
+          .upsert({request_id:jr.id,voter_id:invite.sender_id,approve:true},{onConflict:'request_id,voter_id'});
+        await postProjectSystemMessage(
+          invite.project_id,
+          `${recipientProf?.username||'A member'} accepted ${senderProf?.username||'a teammate'}'s team invite and entered the team vote queue.`
+        );
+        const outcome=await evaluateJoinRequestVote(invite.project_id,jr.id,req.userId).catch(()=>null);
+        if(outcome?.outcome==='approved'){
+          joinedDirectly=true;
+          project=outcome.team||{joinRequest:jr};
+        }else{
+          project={joinRequest:jr};
+        }
+      }
+    }
+  }else if(choice.data==='accept'){
+    if(await currentProject(req.userId))return fail(res,409,'Finish or leave your current project before accepting.');
+    if(await currentProject(invite.sender_id))return fail(res,409,'The sender is already working on another project.');
+    const {data:p,error:e}=await supabase
+      .from('projects')
+      .insert({name:`${invite.idea.slice(0,60)}`,idea:invite.idea,created_by:invite.sender_id})
+      .select()
+      .single();
+    if(e)throw e;
+    await supabase.from('project_members').insert([{project_id:p.id,profile_id:invite.sender_id},{project_id:p.id,profile_id:req.userId}]);
+    project=(await syncTeamSnapshot(p.id,req.userId).catch(()=>null))||p;
+    joinedDirectly=true;
+    const names=(project.members||[]).map(m=>m.username).filter(Boolean);
+    await postProjectSystemMessage(
+      p.id,
+      names.length>=2
+        ? `${names.join(' and ')} formed the team. Project chat is ready.`
+        : 'Your active project chat is ready.'
+    );
   }
   const status=choice.data==='accept'?'accepted':choice.data==='pass'?'passed':'chat_only';
   const {error:e}=await supabase.from('invites').update({status,responded_at:new Date().toISOString()}).eq('id',invite.id);
   if(e)throw e;
   const safeProject=project&&Array.isArray(project.members)?redactTeamForViewer(project,req.userId):project;
-  res.json({status,project:safeProject});
+  res.json({status,joinedDirectly,project:safeProject});
 }));
 
 app.post('/api/projects/:id/invites',auth,asyncRoute(async(req,res)=>{
@@ -2827,7 +3121,7 @@ app.get('/api/teams/suggestions',auth,asyncRoute(async(req,res)=>{
       }
     });
   }
-  const [allTeams,myReqRes]=await Promise.all([
+  const [allTeams,myReqRes,blocks]=await Promise.all([
     loadActiveTeams(null,req.userId),
     supabase
       .from('join_requests')
@@ -2923,12 +3217,12 @@ app.post('/api/projects/:id/join-requests',auth,asyncRoute(async(req,res)=>{
   if(existing?.id){
     await supabase.from('join_votes').delete().eq('request_id',existing.id);
   }
-  const {data:jr,error}=await supabase
-    .from('join_requests')
-    .upsert({project_id:idCheck.data,candidate_id:req.userId,status:'voting'},{onConflict:'project_id,candidate_id'})
-    .select('id,project_id,candidate_id,status,created_at')
-    .single();
-  if(error)throw error;
+  const jr=await upsertJoinRequestRow({
+    projectId:idCheck.data,
+    candidateId:req.userId,
+    origin:'applicant',
+    proposedBy:null
+  });
   res.status(201).json(jr);
 }));
 
@@ -3017,6 +3311,7 @@ app.get('/api/projects/:id/join-requests',auth,asyncRoute(async(req,res)=>{
     const fit=raw&&teamProfile?summarizeTeamFit(raw,teamProfile):null;
     return {
       ...r,
+      origin:resolveJoinRequestOrigin(r,idCheck.data),
       candidateProfile:raw?redactProfileForViewer(raw,req.userId):null,
       teamFit:fit
     };
@@ -3076,12 +3371,12 @@ app.post('/api/projects/:id/nominate',auth,asyncRoute(async(req,res)=>{
     await supabase.from('join_votes').delete().eq('request_id',existing.id);
   }
 
-  const {data:jr,error}=await supabase
-    .from('join_requests')
-    .upsert({project_id:projectId.data,candidate_id:parsed.data.candidateId,status:'voting'},{onConflict:'project_id,candidate_id'})
-    .select('id,project_id,candidate_id,status,created_at')
-    .single();
-  if(error)throw error;
+  const jr=await upsertJoinRequestRow({
+    projectId:projectId.data,
+    candidateId:parsed.data.candidateId,
+    origin:'proposal',
+    proposedBy:req.userId
+  });
 
   // Nominator automatically casts an initial Yes vote
   const {error:voteErr}=await supabase
@@ -3092,7 +3387,7 @@ app.post('/api/projects/:id/nominate',auth,asyncRoute(async(req,res)=>{
   const nominator=team.members.find(m=>m.id===req.userId);
   await postProjectSystemMessage(
     projectId.data,
-    `${nominator?.username||'A teammate'} proposed adding ${candidate.username} by team vote.`
+    `${nominator?.username||'A teammate'} proposed inviting ${candidate.username} by team vote.`
   );
 
   const result=await evaluateJoinRequestVote(projectId.data,jr.id,req.userId);
@@ -3105,6 +3400,7 @@ app.post('/api/projects/:id/nominate',auth,asyncRoute(async(req,res)=>{
   res.status(201).json({
     request:{
       ...jr,
+      origin:'proposal',
       candidateProfile:safeResult.candidate||safeResult.selected||null,
       teamFit:summarizeTeamFit(candidate,team.teamProfile),
       votes:Object.entries(result.votes||{}).map(([voter_id,approve])=>({voter_id,approve}))
@@ -3211,7 +3507,7 @@ app.get('/api/chat-keys/:roomType/:roomId',auth,asyncRoute(async(req,res)=>{
 
   const activeIds=access.activeParticipantIds;
   const [profs,pubMap,roomKeysResult]=await Promise.all([
-    publicProfiles(activeIds),
+    publicProfiles(activeIds,req.userId),
     loadUserChatKeys(activeIds),
     loadRoomKeys(roomType,roomId)
   ]);
@@ -3335,12 +3631,12 @@ app.get('/api/invites/:id/messages',auth,asyncRoute(async(req,res)=>{
       const rows=(memoryInviteMessages.get(inviteId.data)||[])
         .filter(m=>!afterValid||m.created_at>afterValid)
         .slice(-limit);
-      const formatted=await formatInviteMessages(rows);
+      const formatted=await formatInviteMessages(rows,req.userId);
       return res.json({messages:formatted,persisted:false,inviteStatus:access.invite.status});
     }
     throw error;
   }
-  const formatted=await formatInviteMessages(data||[]);
+  const formatted=await formatInviteMessages(data||[],req.userId);
   res.json({messages:formatted,persisted:true,inviteStatus:access.invite.status});
 }));
 
@@ -3383,12 +3679,12 @@ app.post('/api/invites/:id/messages',auth,rateLimit('invite-chat',45,60*1000),as
         kind:'message',
         created_at:new Date().toISOString()
       });
-      const [formatted]=await formatInviteMessages([entry]);
+      const [formatted]=await formatInviteMessages([entry],req.userId);
       return res.status(201).json({message:formatted,persisted:false});
     }
     throw error;
   }
-  const [formatted]=await formatInviteMessages([data]);
+  const [formatted]=await formatInviteMessages([data],req.userId);
   res.status(201).json({message:formatted,persisted:true});
 }));
 
@@ -3492,14 +3788,15 @@ app.post('/api/projects/:id/resolve-join-vote',auth,asyncRoute(async(req,res)=>{
   ranked.sort((a,b)=>b.yes-a.yes||tieBreak(a.c,b.c));
   const winner=ranked[0];
   if(winner.yes<=members.length/2)return fail(res,409,'No candidate has majority approval yet.');
-  await supabase.from('join_requests').update({status:'selected'}).eq('id',winner.id);
-  for(const r of ranked.slice(1))await supabase.from('join_requests').update({status:'not_selected'}).eq('id',r.id);
-  await supabase.from('project_members').upsert({project_id:projectId.data,profile_id:winner.candidate_id,left_at:null},{onConflict:'project_id,profile_id'});
-  const updatedTeam=await syncTeamSnapshot(projectId.data,req.userId).catch(()=>null);
-  const [winnerProf]=await publicProfiles([winner.candidate_id],req.userId);
+  for(const r of ranked.slice(1)){
+    await supabase.from('join_requests').update({status:'not_selected'}).eq('id',r.id);
+  }
+  const result=await evaluateJoinRequestVote(projectId.data,winner.id,req.userId);
   res.json({
-    selected:winnerProf?redactProfileForViewer(winnerProf,req.userId):{id:winner.candidate_id,username:winner.c?.username||'Member',avatar_url:null,rating:null,isNewcomer:true,ratingVisible:false,skills:[]},
-    team:redactTeamForViewer(updatedTeam,req.userId)
+    ...result,
+    ...(result.candidate?{candidate:redactProfileForViewer(result.candidate,req.userId)}:{}),
+    ...(result.selected?{selected:redactProfileForViewer(result.selected,req.userId)}:{}),
+    ...(result.team?{team:redactTeamForViewer(result.team,req.userId)}:{})
   });
 }));
 
@@ -3788,7 +4085,7 @@ app.post('/api/blocks',auth,asyncRoute(async(req,res)=>{
   const parsed=z.object({blockedId:z.string().uuid()}).safeParse(req.body||{});
   if(!parsed.success)return fail(res,400,'Choose a valid user to block.');
   if(parsed.data.blockedId===req.userId)return fail(res,400,'You cannot block yourself.');
-  const target=await getProfile(parsed.data.blockedId);
+  const target=await getProfile(parsed.data.blockedId,req.userId);
   if(!target)return fail(res,404,'User not found.');
   await addUserBlock(req.userId,parsed.data.blockedId);
   res.status(201).json({
@@ -3819,7 +4116,7 @@ app.get('/api/past-teammates',auth,asyncRoute(async(req,res)=>{
   }
   const partnerIds=[...workedMap.keys()].filter(pid=>!blocks.eitherBlocked.has(pid));
   const [profs,activeRows]=await Promise.all([
-    partnerIds.length?publicProfiles(partnerIds):[],
+    partnerIds.length?publicProfiles(partnerIds,req.userId):[],
     partnerIds.length
       ? supabase.from('project_members').select('profile_id,projects!inner(status)').in('profile_id',partnerIds).is('left_at',null).eq('projects.status','active')
       : {data:[]}
@@ -3856,7 +4153,7 @@ app.get('/api/direct-chats',auth,asyncRoute(async(req,res)=>{
     return !blocks.eitherBlocked.has(partnerId);
   });
   const partnerIds=visible.map(c=>c.user_a===req.userId?c.user_b:c.user_a);
-  const profs=partnerIds.length?await publicProfiles(partnerIds):[];
+  const profs=partnerIds.length?await publicProfiles(partnerIds,req.userId):[];
   const byId=new Map(profs.map(p=>[p.id,redactProfileForViewer(p,req.userId)]));
   res.json({
     conversations:visible.map(c=>{
@@ -3887,7 +4184,7 @@ app.post('/api/direct-chats',auth,asyncRoute(async(req,res)=>{
   }
   const [{conversation,persisted},[partnerProf]]=await Promise.all([
     getOrCreateDirectConversation(req.userId,partnerId),
-    publicProfiles([partnerId])
+    publicProfiles([partnerId],req.userId)
   ]);
   res.status(201).json({
     id:conversation.id,
@@ -3924,12 +4221,12 @@ app.get('/api/direct-chats/:id/messages',auth,asyncRoute(async(req,res)=>{
       const rows=(memoryDirectMessages.get(convId.data)||[])
         .filter(m=>!afterValid||m.created_at>afterValid)
         .slice(-limit);
-      const formatted=await formatDirectMessages(rows);
+      const formatted=await formatDirectMessages(rows,req.userId);
       return res.json({messages:formatted,persisted:false});
     }
     throw error;
   }
-  const formatted=await formatDirectMessages(data||[]);
+  const formatted=await formatDirectMessages(data||[],req.userId);
   res.json({messages:formatted,persisted:true});
 }));
 
@@ -3961,12 +4258,12 @@ app.post('/api/direct-chats/:id/messages',auth,rateLimit('direct-chat',45,60*100
         kind:'message',
         created_at:new Date().toISOString()
       });
-      const [formatted]=await formatDirectMessages([entry]);
+      const [formatted]=await formatDirectMessages([entry],req.userId);
       return res.status(201).json({message:formatted,persisted:false});
     }
     throw error;
   }
-  const [formatted]=await formatDirectMessages([data]);
+  const [formatted]=await formatDirectMessages([data],req.userId);
   res.status(201).json({message:formatted,persisted:true});
 }));
 
@@ -3996,7 +4293,7 @@ app.post('/api/projects/continue-with-people',auth,asyncRoute(async(req,res)=>{
       return fail(res,403,'Cannot start a team with a blocked user.');
     }
     if(await currentProject(pid)){
-      const [p]=await publicProfiles([pid]);
+      const [p]=await publicProfiles([pid],req.userId);
       busyNames.push(p?.username||'a teammate');
     }else{
       carryIds.push(pid);
@@ -4014,7 +4311,7 @@ app.post('/api/projects/continue-with-people',auth,asyncRoute(async(req,res)=>{
     .single();
   if(e)throw e;
   await supabase.from('project_members').insert(allIds.map(pid=>({project_id:next.id,profile_id:pid})));
-  const synced=(await syncTeamSnapshot(next.id).catch(()=>null))||next;
+  const synced=(await syncTeamSnapshot(next.id,req.userId).catch(()=>null))||next;
   const names=(synced.members||[]).map(m=>m.username).filter(Boolean);
   await postProjectSystemMessage(
     next.id,

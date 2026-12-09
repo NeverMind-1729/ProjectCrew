@@ -85,6 +85,8 @@ create table if not exists public.join_requests (
   project_id uuid not null references public.projects(id) on delete cascade,
   candidate_id uuid not null references public.profiles(id) on delete cascade,
   status text not null default 'voting' check (status in ('voting','selected','not_selected','candidate_declined')),
+  origin text not null default 'applicant' check (origin in ('applicant','proposal')),
+  proposed_by uuid references public.profiles(id) on delete set null,
   created_at timestamptz not null default now(),
   unique(project_id,candidate_id)
 );
