@@ -272,6 +272,28 @@ const persist=(key,value)=>localStorage.setItem(key,JSON.stringify(value));
 const load=(key,fallback)=>{try{return JSON.parse(localStorage.getItem(key))??fallback}catch{return fallback}};
 const demoUser=()=>({id:'demo-user',username:'JordanD',about:'',avatar_url:null,avatar_visibility:'public',allowedViewerIds:[],allowedViewers:[],rating:0,completedProjects:0,ratedProjectsCount:0,isNewcomer:true,ratingVisible:false,skills:[],requirements:[],optionalRequirements:[],prohibitedRoles:[],profileComplete:false});
 
+function BrandMark({className='mark'}){
+ return (
+  <span className={className} aria-hidden="true">
+   <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+     <linearGradient id="pc-brand-grad" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stopColor="#315d4c"/>
+      <stop offset="100%" stopColor="#173328"/>
+     </linearGradient>
+    </defs>
+    <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#pc-brand-grad)"/>
+    <circle cx="18" cy="26" r="5" fill="#d9ead3"/>
+    <path d="M10.5 45.5C10.5 39.8 14.3 36 18.8 36C20.9 36 22.8 36.8 24.3 38.2" stroke="#d9ead3" strokeWidth="5.2" strokeLinecap="round"/>
+    <circle cx="46" cy="26" r="5" fill="#d9ead3"/>
+    <path d="M53.5 45.5C53.5 39.8 49.7 36 45.2 36C43.1 36 41.2 36.8 39.7 38.2" stroke="#d9ead3" strokeWidth="5.2" strokeLinecap="round"/>
+    <circle cx="32" cy="20" r="6.4" fill="#c9f36a"/>
+    <path d="M20.5 48.5C20.5 40.6 25.4 35.5 32 35.5C38.6 35.5 43.5 40.6 43.5 48.5" stroke="#c9f36a" strokeWidth="6.4" strokeLinecap="round"/>
+   </svg>
+  </span>
+ );
+}
+
 function UserAvatar({person,name,avatarUrl,className='person-avatar',alt}){
  const url=avatarUrl!==undefined?avatarUrl:(person?.avatar_url||null);
  const displayName=name||person?.username||'Member';
@@ -4743,7 +4765,7 @@ export default function App(){
   return (
    <div className="auth-shell">
     <section className="auth-card">
-     <div className="brand"><span className="mark"></span><span>ProjectCrew</span></div>
+     <div className="brand"><BrandMark/><span>ProjectCrew</span></div>
      <div className="eyebrow">Find people who fit your project</div>
      <h1>{authMode==='signup'?'Make things together.':'Welcome back.'}</h1>
      <p className="muted">{authMode==='signup'?'Create your account and jump straight into setting up your roles and ratings. Only your username is shown publicly.':'Sign in with your email and password.'}</p>
@@ -4770,7 +4792,7 @@ export default function App(){
  return (
   <div className="app">
    <aside className="sidebar">
-    <div className="brand"><span className="mark"></span><span>ProjectCrew</span></div>
+    <div className="brand"><BrandMark/><span>ProjectCrew</span></div>
     <div className="navlabel">Workspace</div>
     <nav className="nav" aria-label="Workspace navigation">
      {nav.map(([key,title])=>(
