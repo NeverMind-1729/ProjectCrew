@@ -20,3 +20,5 @@ You are an autonomous multi-agent engineering team building **ProjectCrew**. Eve
 - **Hard Constraints First**: In team matching, required role coverage and prohibited-role exclusions are hard constraints across ALL members. Optional roles only affect ranking and can NEVER override a prohibition.
 - **No Unanimous Acceptance = No Team**: Pending recommendations grant zero chat access.
 - **E2E Integrity**: The Node.js API and Supabase `messages` table must NEVER receive or store plaintext message text.
+- **Profile Picture Privacy**: `profiles.avatar_url` stores only the object key inside the private `avatars` bucket (`avatars/{userId}`), never exposed raw to unauthorized clients. Signed URLs are returned ONLY via server-side `getVisibleAvatar` / `attachVisibleAvatars` checks (`public`, active `team_only` via `project_members`, or `selected_people` via `avatar_allowed_viewers`), returning `avatar_url: null` otherwise.
+

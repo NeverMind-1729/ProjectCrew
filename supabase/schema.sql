@@ -10,8 +10,19 @@ create table if not exists public.profiles (
   profile_complete boolean not null default false,
   rating numeric(3,2) not null default 0.00,
   completed_projects integer not null default 0,
+  avatar_url text,
+  avatar_visibility text not null default 'public' check (avatar_visibility in ('public','team_only','selected_people')),
   created_at timestamptz not null default now()
 );
+
+create table if not exists public.avatar_allowed_viewers (
+  owner_user_id uuid not null references public.profiles(id) on delete cascade,
+  viewer_user_id uuid not null references public.profiles(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key(owner_user_id, viewer_user_id),
+  check(owner_user_id <> viewer_user_id)
+);
+create index if not exists avatar_allowed_viewers_viewer on public.avatar_allowed_viewers(viewer_user_id);
 
 create table if not exists public.skills (
   id uuid primary key default gen_random_uuid(),
@@ -161,6 +172,7 @@ alter table public.project_kick_proposals enable row level security;
 alter table public.project_kick_votes enable row level security;
 alter table public.project_ratings enable row level security;
 alter table public.reports enable row level security;
+alter table public.avatar_allowed_viewers enable row level security;
 
 -- Initial rating is the average of self-assessed skill ratings until teammate ratings have been received from 3 distinct projects; then average each rated project's teammate scores.
 create or replace function public.refresh_profile_rating(target uuid)
