@@ -13,6 +13,39 @@ import {
  isRatingPublic,
  isNewcomerProfile
 } from './projectGovernance.js';
+import {
+ generateIdentityKeypair,
+ wrapPrivateKeyWithPassword,
+ unwrapPrivateKeyWithPassword,
+ computeKeyFingerprint,
+ generateRoomKey,
+ wrapRoomKeyForRecipient,
+ unwrapRoomKeyFromEnvelope,
+ encryptRoomMessage,
+ decryptRoomMessage,
+ parseE2EEEnvelope
+} from './e2ee.js';
+
+const WORKSPACE_VIEWS=new Set(['suggestions','teams','search','invites','project','messages','projects','profile','profileSetup']);
+const VIEW_HASH_MAP={
+ auth:'auth',
+ profileSetup:'setup',
+ suggestions:'suggestions',
+ teams:'teams',
+ search:'search',
+ invites:'invites',
+ project:'project',
+ messages:'messages',
+ projects:'projects',
+ profile:'profile'
+};
+const HASH_VIEW_MAP=Object.fromEntries(Object.entries(VIEW_HASH_MAP).map(([v,h])=>[h,v]));
+
+function parseHashView(){
+ if(typeof window==='undefined')return null;
+ const raw=(window.location.hash||'').replace(/^#\/?/,'').trim().toLowerCase();
+ return HASH_VIEW_MAP[raw]||null;
+}
 
 const SKILL_LEVELS={
  1:'Beginner',
@@ -1059,7 +1092,6 @@ export default function App(){
  const [inviteFilter,setInviteFilter]=useState('all');
  const [invitesLoading,setInvitesLoading]=useState(false);
  const [inviteBusy,setInviteBusy]=useState(false);
- const [withdrawingId,setWithdrawingId]=useState(null);
  const [respondingId,setRespondingId]=useState(null);
  const [composeQuery,setComposeQuery]=useState('');
  const [modal,setModal]=useState('');
@@ -1086,10 +1118,18 @@ export default function App(){
  const [voteBusyId,setVoteBusyId]=useState(null);
  const [removingReqId,setRemovingReqId]=useState(null);
  const [projectMessagesById,setProjectMessagesById]=useState({});
+ const [inviteMessagesById,setInviteMessagesById]=useState({});
  const [chatLoading,setChatLoading]=useState(false);
  const [chatSending,setChatSending]=useState(false);
  const [chatError,setChatError]=useState('');
  const [chatPersisted,setChatPersisted]=useState(null);
+ const [inviteChatPersisted,setInviteChatPersisted]=useState(null);
+ const [e2eeStatus,setE2eeStatus]=useState('locked');
+ const [e2eeFingerprint,setE2eeFingerprint]=useState('');
+ const [e2eeUnlockPassword,setE2eeUnlockPassword]=useState('');
+ const [e2eeUnlockBusy,setE2eeUnlockBusy]=useState(false);
+ const [e2eeUnlockError,setE2eeUnlockError]=useState('');
+ const [roomE2eeMeta,setRoomE2eeMeta]=useState({});
  const [closeVoteBusy,setCloseVoteBusy]=useState(false);
  const [kickTarget,setKickTarget]=useState(null);
  const [kickReason,setKickReason]=useState('');
@@ -1101,10 +1141,51 @@ export default function App(){
  const inlineChatLogRef=useRef(null);
  const activeProjectSnapshotRef=useRef(null);
  const handledClosedIdsRef=useRef(new Set());
+ const e2eeKeysRef=useRef(null);
+ const roomKeyCacheRef=useRef(new Map());
+ const roomMetaCacheRef=useRef(new Map());
+ const lastChatCountsRef=useRef({});
+ const lastThreadKeyRef=useRef('');
  const viewRef=useRef(view);
  useEffect(()=>{viewRef.current=view;},[view]);
 
  const notify=text=>{setNotice(text);setTimeout(()=>setNotice(''),3500)};
+
+ const syncLocationHash=(targetView,{replace=false}={})=>{
+  if(typeof window==='undefined')return;
+  const slug=VIEW_HASH_MAP[targetView];
+  if(!slug)return;
+  const nextHash=`#/${slug}`;
+  if(window.location.hash===nextHash)return;
+  try{
+   if(replace&&window.history?.replaceState){
+    window.history.replaceState(null,'',nextHash);
+   }else if(window.history?.pushState){
+    window.history.pushState(null,'',nextHash);
+   }else{
+    window.location.hash=nextHash;
+   }
+  }catch{}
+ };
+
+ const navigateTo=(nextView,{replace=false}={})=>{
+  let resolved=nextView;
+  if(!user){
+   resolved='auth';
+  }else if(!user.profileComplete&&resolved!=='auth'){
+   resolved='profileSetup';
+  }else if(resolved==='project'&&!activeProject(user,projects)){
+   resolved='suggestions';
+  }else if(!WORKSPACE_VIEWS.has(resolved)&&resolved!=='auth'){
+   resolved='suggestions';
+  }
+  const changed=viewRef.current!==resolved;
+  setView(resolved);
+  syncLocationHash(resolved,{replace});
+  if(changed&&typeof window!=='undefined'){
+   window.scrollTo({top:0,behavior:'auto'});
+  }
+ };
 
  const mapServerInvite=(raw,currentUser)=>{
   const senderProfile=raw.senderProfile?normalizePerson(raw.senderProfile):null;
@@ -1200,7 +1281,7 @@ export default function App(){
  const openInvites=(tab='received')=>{
   setInviteTab(tab);
   setInviteFilter('all');
-  setView('invites');
+  navigateTo('invites');
   if(token)loadInvites(token,user);
  };
 
@@ -1213,11 +1294,288 @@ export default function App(){
    prohibitedRoles:normalizeProhibited(source?.prohibitedRoles)
   });
   setView('profileSetup');
+  syncLocationHash('profileSetup');
+  if(typeof window!=='undefined')window.scrollTo({top:0,behavior:'auto'});
+ };
+
+ const clearE2EEState=()=>{
+  e2eeKeysRef.current=null;
+  roomKeyCacheRef.current.clear();
+  roomMetaCacheRef.current.clear();
+  setE2eeStatus('locked');
+  setE2eeFingerprint('');
+  setE2eeUnlockPassword('');
+  setE2eeUnlockError('');
+  setRoomE2eeMeta({});
+ };
+
+ const initializeE2EEForAccount=async({activeToken,userId,rawPassword})=>{
+  if(!activeToken||!userId||!rawPassword)return;
+  try{
+   const existing=await api('/me/chat-key',{token:activeToken});
+   if(existing?.publicKey&&existing?.wrappedPrivateKey){
+    try{
+     const {privateKey}=await unwrapPrivateKeyWithPassword(existing.wrappedPrivateKey,rawPassword,userId);
+     const fp=existing.fingerprint||await computeKeyFingerprint(existing.publicKey);
+     e2eeKeysRef.current={userId,publicKey:existing.publicKey,privateKey,fingerprint:fp,wrappedPrivateKey:existing.wrappedPrivateKey};
+     setE2eeFingerprint(fp);
+     setE2eeStatus('ready');
+     setE2eeUnlockError('');
+     return;
+    }catch{
+     e2eeKeysRef.current={userId,publicKey:existing.publicKey,privateKey:null,fingerprint:existing.fingerprint||'',wrappedPrivateKey:existing.wrappedPrivateKey};
+     setE2eeFingerprint(existing.fingerprint||'');
+     setE2eeStatus('needs_unlock');
+     return;
+    }
+   }
+   const pair=await generateIdentityKeypair();
+   const wrappedPrivateKey=await wrapPrivateKeyWithPassword(pair.privateKeyJwk,rawPassword,userId);
+   const saved=await api('/me/chat-key',{
+    method:'PUT',
+    token:activeToken,
+    body:{publicKey:pair.publicKey,wrappedPrivateKey}
+   });
+   const fp=saved?.fingerprint||await computeKeyFingerprint(pair.publicKey);
+   e2eeKeysRef.current={userId,publicKey:pair.publicKey,privateKey:pair.privateKey,fingerprint:fp,wrappedPrivateKey};
+   setE2eeFingerprint(fp);
+   setE2eeStatus('ready');
+   setE2eeUnlockError('');
+  }catch{
+   setE2eeStatus('needs_unlock');
+  }
+ };
+
+ const unlockWithPassphrase=async e=>{
+  e.preventDefault();
+  if(!token||!user?.id||!e2eeUnlockPassword)return;
+  setE2eeUnlockBusy(true);
+  setE2eeUnlockError('');
+  try{
+   let bundle=e2eeKeysRef.current?.wrappedPrivateKey;
+   let pub=e2eeKeysRef.current?.publicKey;
+   let fp=e2eeKeysRef.current?.fingerprint||'';
+   if(!bundle||!pub){
+    const existing=await api('/me/chat-key',{token});
+    bundle=existing?.wrappedPrivateKey;
+    pub=existing?.publicKey;
+    fp=existing?.fingerprint||'';
+   }
+   if(!bundle||!pub){
+    const pair=await generateIdentityKeypair();
+    const wrappedPrivateKey=await wrapPrivateKeyWithPassword(pair.privateKeyJwk,e2eeUnlockPassword,user.id);
+    const saved=await api('/me/chat-key',{method:'PUT',token,body:{publicKey:pair.publicKey,wrappedPrivateKey}});
+    const nextFp=saved?.fingerprint||await computeKeyFingerprint(pair.publicKey);
+    e2eeKeysRef.current={userId:user.id,publicKey:pair.publicKey,privateKey:pair.privateKey,fingerprint:nextFp,wrappedPrivateKey};
+    setE2eeFingerprint(nextFp);
+    setE2eeStatus('ready');
+    setE2eeUnlockPassword('');
+    notify('End-to-end encryption unlocked.');
+    return;
+   }
+   const {privateKey}=await unwrapPrivateKeyWithPassword(bundle,e2eeUnlockPassword,user.id);
+   const resolvedFp=fp||await computeKeyFingerprint(pub);
+   e2eeKeysRef.current={userId:user.id,publicKey:pub,privateKey,fingerprint:resolvedFp,wrappedPrivateKey:bundle};
+   setE2eeFingerprint(resolvedFp);
+   setE2eeStatus('ready');
+   setE2eeUnlockPassword('');
+   roomKeyCacheRef.current.clear();
+   notify('Encrypted chat key unlocked.');
+  }catch{
+   setE2eeUnlockError('Passphrase did not unlock your saved key. Try again or reset your chat key.');
+  }finally{
+   setE2eeUnlockBusy(false);
+  }
+ };
+
+ const resetChatKeyWithPassphrase=async()=>{
+  if(!token||!user?.id||!e2eeUnlockPassword.trim())return setE2eeUnlockError('Enter your current account password above to rotate your chat key.');
+  setE2eeUnlockBusy(true);
+  setE2eeUnlockError('');
+  try{
+   const pair=await generateIdentityKeypair();
+   const wrappedPrivateKey=await wrapPrivateKeyWithPassword(pair.privateKeyJwk,e2eeUnlockPassword,user.id);
+   const saved=await api('/me/chat-key',{method:'PUT',token,body:{publicKey:pair.publicKey,wrappedPrivateKey}});
+   const nextFp=saved?.fingerprint||await computeKeyFingerprint(pair.publicKey);
+   e2eeKeysRef.current={userId:user.id,publicKey:pair.publicKey,privateKey:pair.privateKey,fingerprint:nextFp,wrappedPrivateKey};
+   roomKeyCacheRef.current.clear();
+   setE2eeFingerprint(nextFp);
+   setE2eeStatus('ready');
+   setE2eeUnlockPassword('');
+   notify('Generated a fresh end-to-end encryption key for new messages.');
+  }catch(err){
+   setE2eeUnlockError(err.message||'Could not reset encryption key.');
+  }finally{
+   setE2eeUnlockBusy(false);
+  }
+ };
+
+ const ensureRoomKeys=async(roomType,roomId,activeToken=token,{forceRefresh=false,needKeyVersions=[]}={})=>{
+  const cacheKey=`${roomType}:${roomId}`;
+  let keysByVersion=roomKeyCacheRef.current.get(cacheKey);
+  if(!keysByVersion){
+   keysByVersion=new Map();
+   roomKeyCacheRef.current.set(cacheKey,keysByVersion);
+  }
+  if(!activeToken){
+   if(!keysByVersion.has(1)){
+    const rk=await generateRoomKey();
+    keysByVersion.set(1,rk);
+   }
+   setRoomE2eeMeta(prev=>({
+    ...prev,
+    [cacheKey]:{keyVersion:1,missingPublicKeyNames:[],ready:true}
+   }));
+   return {keysByVersion,writeKeyVersion:1,writeKey:keysByVersion.get(1),missingPublicKeyNames:[]};
+  }
+
+  const missingNeeded=needKeyVersions.some(v=>Number.isInteger(v)&&!keysByVersion.has(v));
+  let bundle=roomMetaCacheRef.current.get(cacheKey);
+  if(!bundle||forceRefresh||missingNeeded){
+   bundle=await api(`/chat-keys/${roomType}/${roomId}`,{token:activeToken});
+   roomMetaCacheRef.current.set(cacheKey,bundle);
+  }
+
+  const myIdentity=e2eeKeysRef.current;
+  if(myIdentity?.privateKey&&Array.isArray(bundle?.myKeys)){
+   for(const entry of bundle.myKeys){
+    const kv=Number(entry.keyVersion||1);
+    if(keysByVersion.has(kv))continue;
+    try{
+     const unwrapped=await unwrapRoomKeyFromEnvelope({
+      wrappedEntry:entry,
+      myPrivateKey:myIdentity.privateKey,
+      roomType,
+      roomId
+     });
+     keysByVersion.set(kv,unwrapped);
+    }catch{}
+   }
+  }
+
+  const targetKv=Math.max(
+   Number(bundle?.highestKeyVersion||0),
+   Number(bundle?.minRequiredKeyVersion||1),
+   1
+  );
+  const participants=Array.isArray(bundle?.participants)?bundle.participants:[];
+  const missingPublicKeyNames=participants
+   .filter(p=>!p.publicKey)
+   .map(p=>p.username||'Member');
+
+  if(myIdentity?.privateKey&&myIdentity?.publicKey){
+   let roomKeyForWrite=keysByVersion.get(targetKv)||null;
+   let shouldCreateAndDistribute=false;
+   if(!roomKeyForWrite&&targetKv>=Number(bundle?.minRequiredKeyVersion||1)){
+    // Create room key when none exists at targetKv (first chat message OR post-departure rotation epoch)
+    const anyoneHasTarget=Object.values(bundle?.participantKeyVersions||{}).some(list=>Array.isArray(list)&&list.includes(targetKv));
+    if(!anyoneHasTarget){
+     roomKeyForWrite=await generateRoomKey();
+     keysByVersion.set(targetKv,roomKeyForWrite);
+     shouldCreateAndDistribute=true;
+    }
+   }
+
+   if(roomKeyForWrite){
+    const keyVersionsByUser=bundle?.participantKeyVersions||{};
+    const needRecipients=participants.filter(p=>{
+     if(!p.publicKey)return false;
+     if(shouldCreateAndDistribute)return true;
+     const existing=keyVersionsByUser[p.userId]||[];
+     return !existing.includes(targetKv);
+    });
+    if(needRecipients.length){
+     const entries=[];
+     for(const recipient of needRecipients){
+      try{
+       const wrapped=await wrapRoomKeyForRecipient({
+        roomKey:roomKeyForWrite,
+        myPrivateKey:myIdentity.privateKey,
+        myPublicKey:myIdentity.publicKey,
+        recipientPublicKey:recipient.publicKey,
+        roomType,
+        roomId,
+        keyVersion:targetKv
+       });
+       entries.push({recipientId:recipient.userId,...wrapped});
+      }catch{}
+     }
+     if(entries.length){
+      await api(`/chat-keys/${roomType}/${roomId}/share`,{
+       method:'POST',
+       token:activeToken,
+       body:{entries}
+      }).catch(()=>{});
+      const updatedBundle=await api(`/chat-keys/${roomType}/${roomId}`,{token:activeToken}).catch(()=>null);
+      if(updatedBundle)roomMetaCacheRef.current.set(cacheKey,updatedBundle);
+     }
+    }
+   }
+  }
+
+  setRoomE2eeMeta(prev=>{
+   const prevMeta=prev[cacheKey];
+   const nextReady=Boolean(keysByVersion.get(targetKv));
+   if(
+    prevMeta&&
+    prevMeta.keyVersion===targetKv&&
+    prevMeta.ready===nextReady&&
+    prevMeta.missingPublicKeyNames.join(',')===missingPublicKeyNames.join(',')
+   ){
+    return prev;
+   }
+   return {
+    ...prev,
+    [cacheKey]:{keyVersion:targetKv,missingPublicKeyNames,ready:nextReady}
+   };
+  });
+
+  return {
+   keysByVersion,
+   writeKeyVersion:targetKv,
+   writeKey:keysByVersion.get(targetKv)||null,
+   missingPublicKeyNames
+  };
+ };
+
+ const decryptRoomMessagesList=async(rows,roomType,roomId,keysByVersion)=>{
+  const list=Array.isArray(rows)?rows:[];
+  const out=[];
+  for(const row of list){
+   if(row.kind==='system'){
+    out.push({...row,encrypted:false,decrypted:false});
+    continue;
+   }
+   const env=parseE2EEEnvelope(row.body);
+   if(!env){
+    out.push({...row,encrypted:false,decrypted:true});
+    continue;
+   }
+   const dec=await decryptRoomMessage({
+    envelopeBody:row.body,
+    roomKeysByVersion:keysByVersion,
+    roomType,
+    roomId
+   });
+   if(dec.ok){
+    out.push({...row,body:dec.text,encrypted:true,decrypted:true,keyVersion:dec.keyVersion});
+   }else{
+    out.push({
+     ...row,
+     body:'🔒 Encrypted message — waiting for key exchange or key unlock.',
+     encrypted:true,
+     decrypted:false,
+     decryptError:dec.errorCode
+    });
+   }
+  }
+  return out;
  };
 
  const applySession=(result,messageText)=>{
   const normalized=normalizePerson(result.profile);
   localStorage.removeItem('pc-user');
+  clearE2EEState();
   setAuthToken(result.token);
   setToken(result.token);
   setRefreshToken(result.refreshToken||null);
@@ -1228,8 +1586,10 @@ export default function App(){
   setThreads([]);
   setSelectedThread(null);
   setProjectMessagesById({});
+  setInviteMessagesById({});
   setChatError('');
   setChatPersisted(null);
+  setInviteChatPersisted(null);
   setServerAvailable(null);
   setServerSearchResult(null);
   setServerSuggestions(null);
@@ -1250,7 +1610,10 @@ export default function App(){
   });
   setPassword('');
   setAuthFeedback(null);
-  setView(normalized.profileComplete?'suggestions':'profileSetup');
+  const nextView=normalized.profileComplete?'suggestions':'profileSetup';
+  setView(nextView);
+  syncLocationHash(nextView,{replace:true});
+  if(typeof window!=='undefined')window.scrollTo({top:0,behavior:'auto'});
   if(messageText)notify(messageText);
  };
 
@@ -1386,6 +1749,7 @@ export default function App(){
 
   if(viewRef.current==='project'||viewRef.current==='messages'){
    setView('projects');
+   syncLocationHash('projects',{replace:true});
   }
   if(ended?.myMembership?.leftReason==='kicked'){
    notify(`You were removed from "${label}" by a 3/5 majority team vote.`);
@@ -1485,7 +1849,13 @@ export default function App(){
     await handleRemoteProjectEnded(snap,activeToken);
     return;
    }
-   const list=Array.isArray(data?.messages)?data.messages:[];
+   const rawList=Array.isArray(data?.messages)?data.messages:[];
+   const kvs=[...new Set(rawList.map(m=>parseE2EEEnvelope(m.body)?.kv).filter(Boolean))];
+   const {keysByVersion}=await ensureRoomKeys('project',projectId,activeToken,{
+    forceRefresh:!silent,
+    needKeyVersions:kvs
+   });
+   const list=await decryptRoomMessagesList(rawList,'project',projectId,keysByVersion);
    setProjectMessagesById(prev=>({...prev,[projectId]:list}));
    if(typeof data?.persisted==='boolean')setChatPersisted(data.persisted);
    setChatError('');
@@ -1495,6 +1865,28 @@ export default function App(){
     return;
    }
    if(!silent)setChatError(err.message||'Could not load project messages.');
+  }finally{
+   if(!silent)setChatLoading(false);
+  }
+ };
+
+ const loadInviteMessages=async(inviteId,activeToken=token,silent=false)=>{
+  if(!inviteId||!activeToken)return;
+  if(!silent)setChatLoading(true);
+  try{
+   const data=await api('/invites/'+inviteId+'/messages?limit=150',{token:activeToken});
+   const rawList=Array.isArray(data?.messages)?data.messages:[];
+   const kvs=[...new Set(rawList.map(m=>parseE2EEEnvelope(m.body)?.kv).filter(Boolean))];
+   const {keysByVersion}=await ensureRoomKeys('invite',inviteId,activeToken,{
+    forceRefresh:!silent,
+    needKeyVersions:kvs
+   });
+   const list=await decryptRoomMessagesList(rawList,'invite',inviteId,keysByVersion);
+   setInviteMessagesById(prev=>({...prev,[inviteId]:list}));
+   if(typeof data?.persisted==='boolean')setInviteChatPersisted(data.persisted);
+   setChatError('');
+  }catch(err){
+   if(!silent)setChatError(err.message||'Could not load conversation messages.');
   }finally{
    if(!silent)setChatLoading(false);
   }
@@ -1623,11 +2015,12 @@ export default function App(){
   return people.find(p=>p.id===id)||null;
  };
 
- const startDemo=()=>{
+ const startDemo=async()=>{
   setAuthToken(null);
   setToken(null);
   setRefreshToken(null);
   setExpiresAt(null);
+  clearE2EEState();
   const storedPeople=load('pc-people',null);
   setPeople(Array.isArray(storedPeople)&&storedPeople.length?storedPeople.map(normalizePerson):SEED);
   setProjects(load('pc-projects',[]));
@@ -1638,7 +2031,17 @@ export default function App(){
   const p=demoUser();
   setUser(p);
   setDraft({about:'',skills:[],requirements:[],optionalRequirements:[],prohibitedRoles:[]});
+  try{
+   const pair=await generateIdentityKeypair();
+   const fp=await computeKeyFingerprint(pair.publicKey);
+   e2eeKeysRef.current={userId:p.id,publicKey:pair.publicKey,privateKey:pair.privateKey,fingerprint:fp};
+   setE2eeFingerprint(fp);
+   setE2eeStatus('demo');
+  }catch{
+   setE2eeStatus('demo');
+  }
   setView('profileSetup');
+  syncLocationHash('profileSetup',{replace:true});
   notify('Demo profile ready. Add your roles and self-assessed ratings to continue.');
  };
 
@@ -1657,12 +2060,14 @@ export default function App(){
    setAuthFeedback({kind:'error',text:'Enter your password.'});return;
   }
   setAuthBusy(true);
+  const rawPassword=password;
   try{
    const endpoint=authMode==='signup'?'/auth/register':'/auth/login';
-   const payload=authMode==='signup'?{username:username.trim(),email:cleanEmail,password}:{email:cleanEmail,password};
+   const payload=authMode==='signup'?{username:username.trim(),email:cleanEmail,password:rawPassword}:{email:cleanEmail,password:rawPassword};
    const result=await api(endpoint,{method:'POST',body:payload});
    if(result.token&&result.profile){
     applySession(result,authMode==='signup'?'Account created. Set up your roles and ratings.':'Signed in.');
+    initializeE2EEForAccount({activeToken:result.token,userId:result.profile.id,rawPassword});
    }else{
     setAuthMode('login');
     setPassword('');
@@ -1677,6 +2082,7 @@ export default function App(){
 
  const signOut=async()=>{
   if(token){try{await api('/auth/logout',{method:'POST',token});}catch{}}
+  clearE2EEState();
   setUser(null);
   setToken(null);
   setAuthToken(null);
@@ -1690,8 +2096,10 @@ export default function App(){
   setThreads([]);
   setSelectedThread(null);
   setProjectMessagesById({});
+  setInviteMessagesById({});
   setChatError('');
   setChatPersisted(null);
+  setInviteChatPersisted(null);
   setKickTarget(null);
   setKickReason('');
   setRatingProject(null);
@@ -1703,6 +2111,7 @@ export default function App(){
   setAuthFeedback(null);
   setAuthMode('login');
   setView('auth');
+  syncLocationHash('auth',{replace:true});
  };
 
  const saveProfile=async()=>{
@@ -1734,7 +2143,7 @@ export default function App(){
    loadCurrentProject(token);
    loadTeamSuggestions(token,true);
   }
-  setView('suggestions');
+  navigateTo('suggestions');
   notify(isNewcomerProfile(updated)
    ? `Profile saved. Your self-assessed average (${shownRating(updated)}★) is used privately for matching while others see a Newcomer tag until 3 rated projects.`
    : 'Profile saved.');
@@ -1781,7 +2190,83 @@ export default function App(){
   }
  },[token,view]);
 
- // Keep active project thread auto-created & selected when entering Messages
+ // Keep browser Back / Forward synced with workspace views cleanly
+ useEffect(()=>{
+  syncLocationHash(view,{replace:true});
+  const onHashChange=()=>{
+   const target=parseHashView();
+   if(!target)return;
+   if(!user){setView('auth');return;}
+   if(!user.profileComplete){setView('profileSetup');return;}
+   if(target==='project'&&!activeProject(user,projects)){setView('suggestions');return;}
+   if(WORKSPACE_VIEWS.has(target)&&viewRef.current!==target){
+    setView(target);
+    window.scrollTo({top:0,behavior:'auto'});
+   }
+  };
+  window.addEventListener('hashchange',onHashChange);
+  return()=>window.removeEventListener('hashchange',onHashChange);
+ },[user?.id,user?.profileComplete,projects]);
+
+ // Automatically sync "Chat first" invite threads for both sender and recipient
+ useEffect(()=>{
+  if(!user)return;
+  setThreads(prev=>{
+   const chatFirstInvites=inbox.filter(i=>i.status==='chat_only'&&(i.senderId===user.id||i.recipientId===user.id));
+   const activeInviteIds=new Set(chatFirstInvites.map(i=>i.id));
+   let changed=false;
+   const next=[];
+   for(const t of prev){
+    if(t.kind==='chat-only'&&t.inviteId){
+     if(!activeInviteIds.has(t.inviteId)){
+      changed=true;
+      continue;
+     }
+    }
+    next.push(t);
+   }
+   for(const inv of chatFirstInvites){
+    const threadId='invite-'+inv.id;
+    const isSender=inv.senderId===user.id;
+    const partnerId=isSender?inv.recipientId:inv.senderId;
+    const partner=(isSender?inv.recipientProfile:inv.senderProfile)||personById(partnerId)||{id:partnerId,username:(isSender?inv.recipient:inv.sender)||'Member',rating:0,completedProjects:0,skills:[],requirements:[]};
+    const existingIdx=next.findIndex(t=>t.id===threadId||t.inviteId===inv.id);
+    if(existingIdx>=0){
+     const existing=next[existingIdx];
+     if(existing.id!==threadId||existing.idea!==inv.idea||existing.inviteStatus!==inv.status||existing.members?.[1]?.username!==partner.username){
+      next[existingIdx]={...existing,id:threadId,inviteId:inv.id,kind:'chat-only',members:[user,partner],idea:inv.idea,inviteStatus:inv.status,isRecipient:!isSender,projectId:inv.projectId||null};
+      changed=true;
+     }
+    }else{
+     next.push({
+      id:threadId,
+      inviteId:inv.id,
+      kind:'chat-only',
+      members:[user,partner],
+      idea:inv.idea,
+      inviteStatus:inv.status,
+      isRecipient:!isSender,
+      projectId:inv.projectId||null,
+      messages:[]
+     });
+     changed=true;
+    }
+   }
+   return changed?next:prev;
+  });
+ },[inbox,user?.id]);
+
+ // Re-decrypt cached room messages once identity private key unlocks
+ useEffect(()=>{
+  if(!token||e2eeStatus!=='ready')return;
+  if(project?.id)loadProjectMessages(project.id,token,true);
+  const sel=threads.find(t=>t.id===selectedThread);
+  if(sel?.kind==='chat-only'&&sel.inviteId){
+   loadInviteMessages(sel.inviteId,token,true);
+  }
+ },[e2eeStatus,token]);
+
+ // Keep active project thread synced without resetting explicit invite-chat selections
  useEffect(()=>{
   if(!project)return;
   const chatId='chat-'+project.id;
@@ -1799,10 +2284,10 @@ export default function App(){
     name:project.name,
     members:project.members,
     idea:project.idea,
-    messages:[{id:'sys-welcome-'+project.id,kind:'system',senderName:'ProjectCrew',from:'ProjectCrew',body:'Your active project chat is ready. Keep personal contact details private.',text:'Your active project chat is ready. Keep personal contact details private.',createdAt:new Date().toISOString()}]
+    messages:[{id:'sys-welcome-'+project.id,kind:'system',senderName:'ProjectCrew',from:'ProjectCrew',body:'Your active project chat is ready. Messages are end-to-end encrypted.',text:'Your active project chat is ready. Messages are end-to-end encrypted.',createdAt:new Date().toISOString()}]
    },...prev];
   });
-  if(view==='messages'&&!selectedThread){
+  if(view==='messages'&&(!selectedThread||!threads.some(t=>t.id===selectedThread))){
    setSelectedThread(chatId);
   }
  },[project?.id,project?.members?.length,project?.name,view,selectedThread]);
@@ -1821,6 +2306,23 @@ export default function App(){
   const timer=setInterval(()=>loadProjectMessages(project.id,token,true),2500);
   return()=>clearInterval(timer);
  },[token,project?.id,view]);
+
+ // Poll live invite chat-first messages & invite status while viewing a chat-only thread
+ const activeInviteThreadId=useMemo(()=>{
+  if(view!=='messages')return null;
+  const t=threads.find(x=>x.id===selectedThread)||threads[0]||null;
+  return t?.kind==='chat-only'&&t?.inviteId?t.inviteId:null;
+ },[view,threads,selectedThread]);
+
+ useEffect(()=>{
+  if(!token||!activeInviteThreadId)return;
+  loadInviteMessages(activeInviteThreadId,token,false);
+  const timer=setInterval(()=>{
+   loadInviteMessages(activeInviteThreadId,token,true);
+   loadInvites(token,user,true);
+  },2500);
+  return()=>clearInterval(timer);
+ },[token,activeInviteThreadId]);
 
  // Global real-time sync while on an active project so closure, kick votes, finish votes, and join votes update everyone immediately
  useEffect(()=>{
@@ -2043,22 +2545,6 @@ export default function App(){
   }
  };
 
- const withdrawInvite=async inv=>{
-  if(!inv||inv.status!=='pending')return;
-  setWithdrawingId(inv.id);
-  try{
-   if(token){
-    await api('/invites/'+inv.id,{method:'DELETE',token});
-   }
-   setInbox(prev=>prev.filter(x=>x.id!==inv.id));
-   notify(`Invitation to ${inv.recipient} withdrawn.`);
-  }catch(err){
-   notify(err.message||'Could not withdraw invitation.');
-  }finally{
-   setWithdrawingId(null);
-  }
- };
-
  const respond=async(inv,choice)=>{
   let serverResult=null;
   setRespondingId(inv.id);
@@ -2068,21 +2554,37 @@ export default function App(){
    }
    const nextStatus=choice==='pass'?'passed':choice==='chat'?'chat_only':'accepted';
    setInbox(prev=>prev.map(x=>x.id===inv.id?{...x,status:nextStatus,respondedAt:new Date().toISOString()}:x));
-   if(choice==='pass'){notify('Invitation passed.');return;}
-   const partner=inv.senderProfile||personById(inv.senderId)||{id:inv.senderId,username:inv.sender||'Member',rating:0,completedProjects:0,skills:[],requirements:[]};
-   if(choice==='chat'){
-    const existingThread=threads.find(t=>t.kind==='chat-only'&&t.members.some(m=>m.id===partner.id));
-    if(existingThread){
-     setSelectedThread(existingThread.id);
-    }else{
-     const thread={id:crypto.randomUUID(),kind:'chat-only',members:[user,partner],idea:inv.idea,messages:[]};
-     setThreads(prev=>[thread,...prev]);
-     setSelectedThread(thread.id);
-    }
-    setView('messages');
-    notify('Chat opened; no project has started.');
+   if(choice==='pass'){
+    setThreads(prev=>prev.filter(t=>t.inviteId!==inv.id&&t.id!=='invite-'+inv.id));
+    if(selectedThread==='invite-'+inv.id)setSelectedThread(null);
+    notify('Invitation passed.');
     return;
    }
+   const partner=inv.senderProfile||personById(inv.senderId)||{id:inv.senderId,username:inv.sender||'Member',rating:0,completedProjects:0,skills:[],requirements:[]};
+   if(choice==='chat'){
+    const threadId='invite-'+inv.id;
+    const thread={
+     id:threadId,
+     inviteId:inv.id,
+     kind:'chat-only',
+     members:[user,partner],
+     idea:inv.idea,
+     inviteStatus:'chat_only',
+     isRecipient:inv.recipientId===user?.id,
+     projectId:inv.projectId||null,
+     messages:[]
+    };
+    setThreads(prev=>{
+     const found=prev.find(t=>t.id===threadId||t.inviteId===inv.id);
+     return found?prev.map(t=>t.id===found.id?{...t,...thread,messages:t.messages||[]}:t):[thread,...prev];
+    });
+    setSelectedThread(threadId);
+    navigateTo('messages');
+    if(token)loadInviteMessages(inv.id,token,false);
+    notify('End-to-end encrypted chat opened; no project has started.');
+    return;
+   }
+   setThreads(prev=>prev.filter(t=>t.inviteId!==inv.id&&t.id!=='invite-'+inv.id));
    if(inv.projectId){
     const join={id:serverResult?.project?.joinRequest?.id||crypto.randomUUID(),person:user};
     setProjects(prev=>prev.map(p=>p.id===inv.projectId?{...p,joinRequests:[...(p.joinRequests||[]),join]}:p));
@@ -2105,7 +2607,7 @@ export default function App(){
    };
    setProjects(prev=>[p,...prev.filter(x=>x.id!==p.id)]);
    ensureProjectThread(p);
-   setView('project');
+   navigateTo('project');
    notify('Team formed! Combined offered, required, optional, and prohibited roles are ready.');
   }catch(err){
    notify(err.message||'Could not update invitation.');
@@ -2118,15 +2620,25 @@ export default function App(){
   const isSender=inv.senderId===user?.id;
   const otherId=isSender?inv.recipientId:inv.senderId;
   const otherProfile=(isSender?inv.recipientProfile:inv.senderProfile)||personById(otherId)||{id:otherId,username:(isSender?inv.recipient:inv.sender)||'Member',rating:0,completedProjects:0,skills:[],requirements:[]};
-  const existingThread=threads.find(t=>t.members.some(m=>m.id===otherId));
-  if(existingThread){
-   setSelectedThread(existingThread.id);
-  }else{
-   const thread={id:crypto.randomUUID(),kind:'chat-only',members:[user,otherProfile],idea:inv.idea,messages:[]};
-   setThreads(prev=>[thread,...prev]);
-   setSelectedThread(thread.id);
-  }
-  setView('messages');
+  const threadId='invite-'+inv.id;
+  const thread={
+   id:threadId,
+   inviteId:inv.id,
+   kind:'chat-only',
+   members:[user,otherProfile],
+   idea:inv.idea,
+   inviteStatus:inv.status,
+   isRecipient:!isSender,
+   projectId:inv.projectId||null,
+   messages:[]
+  };
+  setThreads(prev=>{
+   const existing=prev.find(t=>t.id===threadId||t.inviteId===inv.id);
+   return existing?prev.map(t=>t.id===existing.id?{...t,...thread,messages:t.messages||[]}:t):[thread,...prev];
+  });
+  setSelectedThread(threadId);
+  navigateTo('messages');
+  if(token)loadInviteMessages(inv.id,token,false);
  };
 
  const takeOutgoingInvite=async id=>{
@@ -2136,7 +2648,7 @@ export default function App(){
   if(token){
    active=(await loadCurrentProject(token))||active;
   }
-  if(active){ensureProjectThread(active);setView('project');return;}
+  if(active){ensureProjectThread(active);navigateTo('project');return;}
   if(inv.projectId)return notify('Your teammate request is waiting for a group vote.');
   const recipient=inv.recipientProfile||personById(inv.recipientId);
   if(!recipient)return notify('This project is no longer active.');
@@ -2144,7 +2656,7 @@ export default function App(){
   const nextProject={id:crypto.randomUUID(),name:inv.idea.slice(0,48),idea:inv.idea,status:'active',members,teamProfile:computeTeamProfile(members),createdAt:Date.now()};
   setProjects(prev=>[nextProject,...prev]);
   ensureProjectThread(nextProject);
-  setView('project');
+  navigateTo('project');
   notify(recipient.username+' accepted. Your team workspace is ready.');
  };
 
@@ -2163,7 +2675,7 @@ export default function App(){
     name:p.name,
     members:p.members,
     idea:p.idea,
-    messages:[{id:'sys-welcome-'+p.id,kind:'system',senderName:'ProjectCrew',from:'ProjectCrew',body:'Your active project chat is ready. Keep personal contact details private.',text:'Your active project chat is ready. Keep personal contact details private.',createdAt:new Date().toISOString()}]
+    messages:[{id:'sys-welcome-'+p.id,kind:'system',senderName:'ProjectCrew',from:'ProjectCrew',body:'Your active project chat is ready. Messages are end-to-end encrypted.',text:'Your active project chat is ready. Messages are end-to-end encrypted.',createdAt:new Date().toISOString()}]
    },...prev];
   });
   setSelectedThread(chatId);
@@ -2172,7 +2684,7 @@ export default function App(){
  const openProjectChat=()=>{
   if(!project)return notify('No active project yet.');
   ensureProjectThread(project);
-  setView('messages');
+  navigateTo('messages');
   if(token)loadProjectMessages(project.id,token,false);
  };
 
@@ -2209,11 +2721,26 @@ export default function App(){
    id:m.id||`demo-${idx}`,
    senderId:m.senderId||(m.from===user?.username?user?.id:null),
    senderName:m.senderName||m.from||'Member',
-   body:m.body??m.text??'',
+   body:m.decryptedPlaintext??m.body??m.text??'',
+   encrypted:Boolean(m.encrypted),
    kind:m.kind||(m.from==='ProjectCrew'?'system':'message'),
    createdAt:m.createdAt||null
   }));
  },[project,token,projectMessagesById,threads,user?.id,user?.username]);
+
+ const activeInviteThreadMessages=useMemo(()=>{
+  if(!activeThread||activeThread.kind!=='chat-only'||!activeThread.inviteId)return [];
+  if(token)return inviteMessagesById[activeThread.inviteId]||[];
+  return (activeThread.messages||[]).map((m,idx)=>({
+   id:m.id||`inv-demo-${idx}`,
+   senderId:m.senderId||(m.from===user?.username?user?.id:null),
+   senderName:m.senderName||m.from||'Member',
+   body:m.decryptedPlaintext??m.body??m.text??'',
+   encrypted:Boolean(m.encrypted),
+   kind:m.kind||(m.from==='ProjectCrew'?'system':'message'),
+   createdAt:m.createdAt||null
+  }));
+ },[activeThread,token,inviteMessagesById,user?.id,user?.username]);
 
  const scrollChatToBottom=ref=>{
   requestAnimationFrame(()=>{
@@ -2223,25 +2750,52 @@ export default function App(){
  };
 
  useEffect(()=>{
-  if(view==='messages')scrollChatToBottom(chatLogRef);
-  if(view==='project')scrollChatToBottom(inlineChatLogRef);
- },[activeProjectMessages.length,activeThread?.id,activeThread?.messages?.length,view]);
+  const key=view==='project'
+   ? `project:${project?.id||''}`
+   : `messages:${activeThread?.id||''}`;
+  const count=view==='project'
+   ? activeProjectMessages.length
+   : (activeThread?.kind==='project'&&project&&activeThread.projectId===project.id
+      ? activeProjectMessages.length
+      : activeInviteThreadMessages.length);
+  const prevCount=lastChatCountsRef.current[key]??-1;
+  const threadSwitched=lastThreadKeyRef.current!==key;
+  lastChatCountsRef.current[key]=count;
+  lastThreadKeyRef.current=key;
+  if(threadSwitched||count>prevCount){
+   if(view==='messages')scrollChatToBottom(chatLogRef);
+   if(view==='project')scrollChatToBottom(inlineChatLogRef);
+  }
+ },[activeProjectMessages.length,activeInviteThreadMessages.length,activeThread?.id,view,project?.id]);
 
  const sendProjectMessage=async(rawText=message)=>{
   const body=String(rawText||'').trim();
   if(!body||!project||chatSending)return;
   if(body.length>2000)return notify('Messages can be up to 2,000 characters.');
   if(token){
+   if(e2eeStatus==='needs_unlock'||!e2eeKeysRef.current?.privateKey){
+    return notify('Unlock your end-to-end encryption key first to send messages.');
+   }
    setChatSending(true);
    setChatError('');
    try{
-    const res=await api('/projects/'+project.id+'/messages',{method:'POST',token,body:{body}});
+    const {writeKey,writeKeyVersion}=await ensureRoomKeys('project',project.id,token,{forceRefresh:true});
+    if(!writeKey)throw new Error('Could not initialize room encryption key.');
+    const envelope=await encryptRoomMessage({
+     plaintext:body,
+     roomKey:writeKey,
+     roomType:'project',
+     roomId:project.id,
+     keyVersion:writeKeyVersion
+    });
+    const res=await api('/projects/'+project.id+'/messages',{method:'POST',token,body:{body:envelope}});
     const saved=res?.message;
     if(saved){
+     const displayMsg={...saved,body,encrypted:true,decrypted:true,keyVersion:writeKeyVersion};
      setProjectMessagesById(prev=>{
       const existing=prev[project.id]||[];
       if(existing.some(m=>m.id===saved.id))return prev;
-      return {...prev,[project.id]:[...existing,saved]};
+      return {...prev,[project.id]:[...existing,displayMsg]};
      });
     }
     if(typeof res?.persisted==='boolean')setChatPersisted(res.persisted);
@@ -2256,6 +2810,20 @@ export default function App(){
    }
    return;
   }
+  const {writeKey,writeKeyVersion}=await ensureRoomKeys('project',project.id,null);
+  const cipher=await encryptRoomMessage({
+   plaintext:body,
+   roomKey:writeKey,
+   roomType:'project',
+   roomId:project.id,
+   keyVersion:writeKeyVersion
+  });
+  const dec=await decryptRoomMessage({
+   envelopeBody:cipher,
+   roomKeysByVersion:new Map([[writeKeyVersion,writeKey]]),
+   roomType:'project',
+   roomId:project.id
+  });
   const chatId='chat-'+project.id;
   const demoMsg={
    id:crypto.randomUUID(),
@@ -2263,8 +2831,11 @@ export default function App(){
    senderId:user.id,
    senderName:user.username,
    from:user.username,
-   body,
-   text:body,
+   body:dec.ok?dec.text:body,
+   text:dec.ok?dec.text:body,
+   decryptedPlaintext:dec.ok?dec.text:body,
+   envelope:cipher,
+   encrypted:true,
    kind:'message',
    createdAt:new Date().toISOString()
   };
@@ -2280,16 +2851,82 @@ export default function App(){
   scrollChatToBottom(inlineChatLogRef);
  };
 
+ const sendInviteMessage=async(inviteId,rawText=message)=>{
+  const body=String(rawText||'').trim();
+  if(!body||!inviteId||chatSending)return;
+  if(body.length>2000)return notify('Messages can be up to 2,000 characters.');
+  if(token){
+   if(e2eeStatus==='needs_unlock'||!e2eeKeysRef.current?.privateKey){
+    return notify('Unlock your end-to-end encryption key first to send messages.');
+   }
+   setChatSending(true);
+   setChatError('');
+   try{
+    const {writeKey,writeKeyVersion}=await ensureRoomKeys('invite',inviteId,token,{forceRefresh:true});
+    if(!writeKey)throw new Error('Could not initialize conversation encryption key.');
+    const envelope=await encryptRoomMessage({
+     plaintext:body,
+     roomKey:writeKey,
+     roomType:'invite',
+     roomId:inviteId,
+     keyVersion:writeKeyVersion
+    });
+    const res=await api('/invites/'+inviteId+'/messages',{method:'POST',token,body:{body:envelope}});
+    const saved=res?.message;
+    if(saved){
+     const displayMsg={...saved,body,encrypted:true,decrypted:true,keyVersion:writeKeyVersion};
+     setInviteMessagesById(prev=>{
+      const existing=prev[inviteId]||[];
+      if(existing.some(m=>m.id===saved.id))return prev;
+      return {...prev,[inviteId]:[...existing,displayMsg]};
+     });
+    }
+    if(typeof res?.persisted==='boolean')setInviteChatPersisted(res.persisted);
+    setMessage('');
+    scrollChatToBottom(chatLogRef);
+   }catch(err){
+    setChatError(err.message||'Message could not be sent.');
+    notify(err.message||'Message could not be sent.');
+   }finally{
+    setChatSending(false);
+   }
+   return;
+  }
+  const {writeKey,writeKeyVersion}=await ensureRoomKeys('invite',inviteId,null);
+  const cipher=await encryptRoomMessage({
+   plaintext:body,
+   roomKey:writeKey,
+   roomType:'invite',
+   roomId:inviteId,
+   keyVersion:writeKeyVersion
+  });
+  const localMsg={
+   id:crypto.randomUUID(),
+   senderId:user.id,
+   from:user.username,
+   senderName:user.username,
+   body,
+   text:body,
+   decryptedPlaintext:body,
+   envelope:cipher,
+   encrypted:true,
+   kind:'message',
+   createdAt:new Date().toISOString()
+  };
+  setThreads(prev=>prev.map(t=>(t.id==='invite-'+inviteId||t.inviteId===inviteId)?{...t,messages:[...(t.messages||[]),localMsg]}:t));
+  setMessage('');
+  scrollChatToBottom(chatLogRef);
+ };
+
  const sendMessage=async()=>{
   const body=message.trim();
   if(!body||!activeThread)return;
   if(activeThread.kind==='project'&&project&&activeThread.projectId===project.id){
    return sendProjectMessage(body);
   }
-  const localMsg={id:crypto.randomUUID(),from:user.username,senderName:user.username,body,text:body,kind:'message',createdAt:new Date().toISOString()};
-  setThreads(prev=>prev.map(t=>t.id===activeThread.id?{...t,messages:[...(t.messages||[]),localMsg]}:t));
-  setMessage('');
-  scrollChatToBottom(chatLogRef);
+  if(activeThread.kind==='chat-only'&&activeThread.inviteId){
+   return sendInviteMessage(activeThread.inviteId,body);
+  }
  };
 
  const computeDemoRatingClassification=proj=>{
@@ -2324,7 +2961,7 @@ export default function App(){
     if(freshMe)setUser(normalizePerson(freshMe));
     const ended=result?.project?normalizeHistoryProject(result.project):(historyList.find(p=>p.id===leavingId)||null);
     setModal('');
-    setView('projects');
+    navigateTo('projects',{replace:true});
     notify(result?.closed
      ? `You left "${leavingName}". The project has now closed.`
      : `You left "${leavingName}". You can rate teammates whose time overlapped with yours.`);
@@ -2360,7 +2997,7 @@ export default function App(){
    setProjects(prev=>prev.map(p=>p.id===leavingId?updated:p));
    appendDemoProjectSystemMessage(leavingId,`${user.username} left the team.`);
    setModal('');
-   setView('projects');
+   navigateTo('projects',{replace:true});
    notify(`You left "${leavingName}".`);
    if(cls.ratable.length)openRatingsForProject(updated);
   }catch(err){
@@ -2397,7 +3034,7 @@ export default function App(){
    done.nonOverlappingMembers=cls.nonOverlapping;
    setProjects(prev=>prev.map(p=>p.id===project.id?done:p));
    appendDemoProjectSystemMessage(project.id,`All members voted to ${closeVote.closedMode==='completed'?'finish':'dissolve'}. Project closed for everyone!`);
-   setView('projects');
+   navigateTo('projects',{replace:true});
    notify(`Unanimous vote reached! "${project.name}" is now ${closeVote.closedMode}.`);
    if(cls.ratable.length)openRatingsForProject(done);
    return;
@@ -2433,7 +3070,7 @@ export default function App(){
     const freshMe=await api('/me',{token}).catch(()=>null);
     if(freshMe)setUser(normalizePerson(freshMe));
     const ended=res.project?normalizeHistoryProject(res.project):(historyList.find(p=>p.id===project.id)||null);
-    setView('projects');
+    navigateTo('projects');
     notify(`Unanimous vote reached! "${project.name}" is now ${res.status} for everyone.`);
     if(ended&&(ended.ratableMembers||[]).length){
      openRatingsForProject(ended);
@@ -2682,7 +3319,7 @@ export default function App(){
     const result=await api('/projects/'+old.id+'/continue',{method:'POST',token,body:{name:'Next project',idea:''}});
     await loadCurrentProject(token);
     ensureProjectThread({...next,id:result.id});
-    setView('project');
+    navigateTo('project');
     return;
    }catch(err){return notify(err.message||'Could not continue this group.');}
   }
@@ -2691,7 +3328,7 @@ export default function App(){
   next.allMembers=next.members;
   setProjects(prev=>[next,...prev]);
   ensureProjectThread(next);
-  setView('project');
+  navigateTo('project');
  };
 
  const openNominateModal=()=>{
@@ -3034,16 +3671,18 @@ export default function App(){
    <aside className="sidebar">
     <div className="brand"><span className="mark"></span><span>ProjectCrew</span></div>
     <div className="navlabel">Workspace</div>
-    <nav className="nav">
+    <nav className="nav" aria-label="Workspace navigation">
      {nav.map(([key,title])=>(
       <button
+       type="button"
        key={key}
+       aria-current={view===key?'page':undefined}
        className={view===key?'active':''}
        onClick={()=>{
         if(!user.profileComplete)return notify('Finish your profile before exploring ProjectCrew.');
         if(key==='project'&&!project)return notify('No active project yet.');
-        if(key==='messages'&&project){openProjectChat();return;}
-        setView(key);
+        if(key==='messages'&&project&&(!selectedThread||!threads.some(t=>t.id===selectedThread))){openProjectChat();return;}
+        navigateTo(key);
        }}
       >
        <span>{title}</span>
@@ -3055,7 +3694,7 @@ export default function App(){
      ))}
     </nav>
     <div className="sidebar-user">
-     <button className="avatar" onClick={()=>user.profileComplete&&setView('profile')}>{user.username.slice(0,2).toUpperCase()}</button>
+     <button type="button" className="avatar" title="My profile" onClick={()=>user.profileComplete&&navigateTo('profile')}>{user.username.slice(0,2).toUpperCase()}</button>
      <div>
       <strong>{user.username}</strong>
       <small>
@@ -3064,7 +3703,7 @@ export default function App(){
         : `★ ${shownRating(user)}`}  |  {user.completedProjects} projects
       </small>
      </div>
-     <button className="logout" title="Sign out" onClick={signOut}>Sign out</button>
+     <button type="button" className="logout" title="Sign out" onClick={signOut}>Sign out</button>
     </div>
    </aside>
 
@@ -3181,7 +3820,7 @@ export default function App(){
             onInvite={invitePerson}
            />
           ))}</div>
-        : <div className="empty"><b>No reciprocal matches yet.</b><p className="muted">Try Open Search to browse and invite any available member, even when roles don't match both ways.</p><button className="button light small" onClick={()=>setView('search')}>Open Search people</button></div>}
+        : <div className="empty"><b>No reciprocal matches yet.</b><p className="muted">Try Open Search to browse and invite any available member, even when roles don't match both ways.</p><button className="button light small" onClick={()=>navigateTo('search')}>Open Search people</button></div>}
      </>
     )}
 
@@ -3211,7 +3850,7 @@ export default function App(){
          <b>Team invite mode · {project.name}</b>
          <span className="muted">Invitations you send here ask available members to join your current project (majority team vote).</span>
         </div>
-        <button type="button" className="button ghost small" onClick={()=>setView('project')}>Back to project</button>
+        <button type="button" className="button ghost small" onClick={()=>navigateTo('project')}>Back to project</button>
        </div>
       )}
 
@@ -3400,7 +4039,7 @@ export default function App(){
        <div>
         <div className="eyebrow">Invitations</div>
         <h1>Manage your invitations.</h1>
-        <p>Send project invitations, review who invited you, track replies, or withdraw pending invites.</p>
+        <p>Send project invitations, review who invited you, chat first before committing, and track replies.</p>
        </div>
        <div className="actions">
         {token&&(
@@ -3538,20 +4177,23 @@ export default function App(){
               </>
              )}
              {!isReceived&&isPending&&(
-              <button
-               type="button"
-               className="button ghost small"
-               disabled={withdrawingId===inv.id}
-               onClick={()=>withdrawInvite(inv)}
-              >
-               {withdrawingId===inv.id?'Withdrawing...':'Withdraw invite'}
-              </button>
+              <span className="invite-pending-note">Awaiting recipient reply</span>
              )}
              {inv.status==='accepted'&&(
               <button type="button" className="button small" onClick={()=>takeOutgoingInvite(inv.id)}>Open project</button>
              )}
              {inv.status==='chat_only'&&(
-              <button type="button" className="button light small" onClick={()=>openInviteChat(inv)}>Open chat</button>
+              <>
+               {isReceived&&(
+                <>
+                 <button type="button" className="button ghost small" disabled={respondingId===inv.id} onClick={()=>respond(inv,'pass')}>Pass</button>
+                 <button type="button" className="button small" disabled={respondingId===inv.id} onClick={()=>respond(inv,'accept')}>
+                  {respondingId===inv.id?'Saving...':(inv.projectId?'Request to join':'Accept & start')}
+                 </button>
+                </>
+               )}
+               <button type="button" className="button light small" onClick={()=>openInviteChat(inv)}>Open chat</button>
+              </>
              )}
             </div>
            </div>
@@ -3577,7 +4219,7 @@ export default function App(){
          {inviteFilter!=='all'
           ? <button type="button" className="button light small" onClick={()=>setInviteFilter('all')}>Show all</button>
           : <>
-             <button type="button" className="button light small" onClick={()=>setView('search')}>Search people</button>
+             <button type="button" className="button light small" onClick={()=>navigateTo('search')}>Search people</button>
              <button type="button" className="button small" onClick={openComposeInvite}>+ Send invitation</button>
             </>}
         </div>
@@ -3634,7 +4276,7 @@ export default function App(){
        <div className="empty">
         <b>You're currently on an active team ({project.name}).</b>
         <p className="muted">Team recommendations appear when you're looking to join a new crew. Open My project to inspect your team's combined offered, required, optional, and prohibited roles.</p>
-        <button type="button" className="button light small" onClick={()=>setView('project')}>Open My project</button>
+        <button type="button" className="button light small" onClick={()=>navigateTo('project')}>Open My project</button>
        </div>
       ):(
        <>
@@ -3710,7 +4352,7 @@ export default function App(){
             ? <button type="button" className="button light small" onClick={()=>setTeamFilterMode('all')}>Show all matches</button>
             : <>
                <button type="button" className="button light small" onClick={()=>openProfileEditor(user)}>Update my roles</button>
-               <button type="button" className="button small" onClick={()=>setView('search')}>Search people</button>
+               <button type="button" className="button small" onClick={()=>navigateTo('search')}>Search people</button>
               </>}
           </div>
          </div>
@@ -4018,7 +4660,7 @@ export default function App(){
          <div className="idea-box"><b>Project idea</b><p>{project.idea}</p></div>
          <div className="actions">
           <button type="button" className="button light small" onClick={openNominateModal}>+ Propose person to vote</button>
-          <button type="button" className="button ghost small" onClick={()=>setView('search')}>Browse Search people</button>
+          <button type="button" className="button ghost small" onClick={()=>navigateTo('search')}>Browse Search people</button>
          </div>
         </section>
 
@@ -4154,104 +4796,161 @@ export default function App(){
        </div>
 
        <section className="panel inline-chat-panel">
-        <div className="chat-head">
-         <div>
-          <h2>Active project chat</h2>
-          <small>{project.members.map(m=>m.username).join(', ')}  ·  {totalMembers} {totalMembers===1?'member':'members'}</small>
-         </div>
-         <div className="actions">
-          {token&&(
-           <button type="button" className="button ghost small" disabled={chatLoading} onClick={()=>loadProjectMessages(project.id,token,false)}>
-            {chatLoading?'Loading...':'Refresh'}
-           </button>
-          )}
-          <button type="button" className="button light small" onClick={openProjectChat}>Full view</button>
-         </div>
-        </div>
-        {chatError&&<div className="chat-error-bar">{chatError}</div>}
-        <div className="chat-log inline-chat-log" ref={inlineChatLogRef}>
-         {chatLoading&&!activeProjectMessages.length?(
-          <div className="chat-empty-state">Loading project messages...</div>
-         ):activeProjectMessages.length?(
-          activeProjectMessages.map(m=>{
-           if(m.kind==='system'){
-            return (
-             <div className="chat-system-pill" key={m.id}>
-              <span>{m.body}</span>
-              {m.createdAt&&<time>{formatChatTime(m.createdAt)}</time>}
+        {(()=>{
+         const projMeta=roomE2eeMeta[`project:${project.id}`]||null;
+         const needsUnlock=Boolean(token&&e2eeStatus==='needs_unlock');
+         return (
+          <>
+           <div className="chat-head">
+            <div>
+             <div className="chat-head-title">
+              <h2>Active project chat</h2>
+              <span className={`e2ee-pill${needsUnlock?' locked':projMeta?.missingPublicKeyNames?.length?' warn':''}`} title={e2eeFingerprint?`Key fingerprint: ${e2eeFingerprint}`:'ECDH P-256 + AES-256-GCM'}>
+               {needsUnlock?'🔑 Key locked':projMeta?.keyVersion?`🔒 End-to-end encrypted · v${projMeta.keyVersion}`:'🔒 End-to-end encrypted'}
+              </span>
              </div>
-            );
-           }
-           const isMine=(m.senderId&&m.senderId===user.id)||m.senderName===user.username;
-           return (
-            <div className={isMine?'chat-row mine':'chat-row'} key={m.id}>
-             {!isMine&&<span className="chat-avatar">{(m.senderName||'M').slice(0,2).toUpperCase()}</span>}
-             <div className={isMine?'bubble mine':'bubble'}>
-              <div className="bubble-meta">
-               <b>{isMine?'You':m.senderName}</b>
-               {m.createdAt&&<time>{formatChatTime(m.createdAt)}</time>}
-              </div>
-              <p>{m.body}</p>
-             </div>
+             <small>{project.members.map(m=>m.username).join(', ')}  ·  {totalMembers} {totalMembers===1?'member':'members'}</small>
             </div>
-           );
-          })
-         ):(
-          <div className="chat-empty-state">
-           <b>Start the conversation</b>
-           <span>Say hello to your teammates and coordinate your next milestone.</span>
-          </div>
-         )}
-        </div>
-        <form className="chat-send" onSubmit={e=>{e.preventDefault();sendProjectMessage(message);}}>
-         <input
-          value={message}
-          maxLength={2000}
-          disabled={chatSending}
-          onChange={e=>setMessage(e.target.value)}
-          placeholder={`Message ${project.name}...`}
-         />
-         <button type="submit" className="button" disabled={chatSending||!message.trim()}>
-          {chatSending?'Sending...':'Send'}
-         </button>
-        </form>
-        <div className="chat-safety">
-         {token
-          ? (chatPersisted===false
-             ? 'Live team chat is synced across all active members in this server session. Run the project_messages SQL in Supabase to persist history across restarts.'
-             : 'Live team chat synced automatically with your active project members. Keep private contact details safe.')
-          : 'Demo mode: messages are saved locally in this browser.'}
-        </div>
+            <div className="actions">
+             {token&&(
+              <button type="button" className="button ghost small" disabled={chatLoading} onClick={()=>loadProjectMessages(project.id,token,false)}>
+               {chatLoading?'Loading...':'Refresh'}
+              </button>
+             )}
+             <button type="button" className="button light small" onClick={openProjectChat}>Full view</button>
+            </div>
+           </div>
+           {needsUnlock&&(
+            <div className="chat-unlock-banner">
+             <div><b>Unlock your encryption key</b> to decrypt and send messages in this browser session.</div>
+             <form className="chat-unlock-form" onSubmit={unlockWithPassphrase}>
+              <input
+               type="password"
+               value={e2eeUnlockPassword}
+               onChange={e=>setE2eeUnlockPassword(e.target.value)}
+               placeholder="Enter account password..."
+               disabled={e2eeUnlockBusy}
+              />
+              <button type="submit" className="button small" disabled={e2eeUnlockBusy||!e2eeUnlockPassword}>
+               {e2eeUnlockBusy?'Unlocking...':'Unlock'}
+              </button>
+              <button type="button" className="button ghost small" disabled={e2eeUnlockBusy||!e2eeUnlockPassword} onClick={resetChatKeyWithPassphrase}>
+               New key
+              </button>
+             </form>
+             {e2eeUnlockError&&<div className="tiny-muted" style={{color:'#8a2c24'}}>{e2eeUnlockError}</div>}
+            </div>
+           )}
+           {token&&!needsUnlock&&projMeta?.missingPublicKeyNames?.length>0&&(
+            <div className="chat-unlock-banner">
+             <span>Waiting for {projMeta.missingPublicKeyNames.join(', ')} to sign in once so their encryption key is ready for new messages.</span>
+            </div>
+           )}
+           {chatError&&<div className="chat-error-bar">{chatError}</div>}
+           <div className="chat-log inline-chat-log" ref={inlineChatLogRef}>
+            {chatLoading&&!activeProjectMessages.length?(
+             <div className="chat-empty-state">Loading encrypted messages...</div>
+            ):activeProjectMessages.length?(
+             activeProjectMessages.map(m=>{
+              if(m.kind==='system'){
+               return (
+                <div className="chat-system-pill" key={m.id}>
+                 <span>{m.body}</span>
+                 {m.createdAt&&<time>{formatChatTime(m.createdAt)}</time>}
+                </div>
+               );
+              }
+              const isMine=(m.senderId&&m.senderId===user.id)||m.senderName===user.username;
+              return (
+               <div className={isMine?'chat-row mine':'chat-row'} key={m.id}>
+                {!isMine&&<span className="chat-avatar">{(m.senderName||'M').slice(0,2).toUpperCase()}</span>}
+                <div className={isMine?'bubble mine':'bubble'}>
+                 <div className="bubble-meta">
+                  <b>{isMine?'You':m.senderName}</b>
+                  {m.createdAt&&<time>{formatChatTime(m.createdAt)}</time>}
+                 </div>
+                 <p>{m.body}</p>
+                </div>
+               </div>
+              );
+             })
+            ):(
+             <div className="chat-empty-state">
+              <b>Start the encrypted conversation</b>
+              <span>Say hello to your teammates. Only current project members hold the decryption key.</span>
+             </div>
+            )}
+           </div>
+           <form className="chat-send" onSubmit={e=>{e.preventDefault();sendProjectMessage(message);}}>
+            <input
+             value={message}
+             maxLength={2000}
+             disabled={chatSending||needsUnlock}
+             onChange={e=>setMessage(e.target.value)}
+             placeholder={needsUnlock?'Unlock your key above to message...':`Message ${project.name}...`}
+            />
+            <button type="submit" className="button" disabled={chatSending||needsUnlock||!message.trim()}>
+             {chatSending?'Encrypting...':'Send'}
+            </button>
+           </form>
+           <div className="chat-safety">
+            {token
+             ? (chatPersisted===false
+                ? 'End-to-end encrypted (ECDH P-256 + AES-256-GCM). Run the latest supabase/schema.sql to persist ciphertext history across server restarts.'
+                : 'End-to-end encrypted (ECDH P-256 + AES-256-GCM). Only active teammates hold the room key, and the key rotates whenever a member leaves.')
+             : 'Demo mode: messages are encrypted in-browser with Web Crypto AES-256-GCM.'}
+           </div>
+          </>
+         );
+        })()}
        </section>
       </>
      );
-    })():<div className="empty"><b>No active team yet.</b><p className="muted">Accept an invitation to form a team, or request to join one in Team suggestions.</p><button type="button" className="button light small" onClick={()=>setView('teams')}>Browse Team suggestions</button></div>)}
+    })():<div className="empty"><b>No active team yet.</b><p className="muted">Accept an invitation to form a team, or request to join one in Team suggestions.</p><button type="button" className="button light small" onClick={()=>navigateTo('teams')}>Browse Team suggestions</button></div>)}
 
     {view==='messages'&&(()=>{
      const isLiveProjectThread=Boolean(activeThread?.kind==='project'&&project&&activeThread.projectId===project.id);
+     const isInviteChatThread=Boolean(activeThread?.kind==='chat-only'&&activeThread.inviteId);
+     const linkedInvite=isInviteChatThread?inbox.find(i=>i.id===activeThread.inviteId):null;
      const shownMessages=isLiveProjectThread
       ? activeProjectMessages
-      : (activeThread?.messages||[]).map((m,i)=>({
-         id:m.id||`local-${i}`,
-         senderId:m.senderId||null,
-         senderName:m.senderName||m.from||'Member',
-         body:m.body??m.text??'',
-         kind:m.kind||(m.from==='ProjectCrew'?'system':'message'),
-         createdAt:m.createdAt||null
-        }));
+      : isInviteChatThread
+       ? activeInviteThreadMessages
+       : (activeThread?.messages||[]).map((m,i)=>({
+          id:m.id||`local-${i}`,
+          senderId:m.senderId||null,
+          senderName:m.senderName||m.from||'Member',
+          body:m.body??m.text??'',
+          kind:m.kind||(m.from==='ProjectCrew'?'system':'message'),
+          createdAt:m.createdAt||null
+         }));
+     const roomCacheKey=isLiveProjectThread
+      ? `project:${project.id}`
+      : isInviteChatThread
+       ? `invite:${activeThread.inviteId}`
+       : '';
+     const roomMeta=roomCacheKey?(roomE2eeMeta[roomCacheKey]||null):null;
+     const needsUnlock=Boolean(token&&e2eeStatus==='needs_unlock'&&(isLiveProjectThread||isInviteChatThread));
+     const canAcceptLinkedInvite=Boolean(
+      linkedInvite&&
+      linkedInvite.recipientId===user?.id&&
+      (linkedInvite.status==='pending'||linkedInvite.status==='chat_only')
+     );
+     const isInviteClosed=Boolean(linkedInvite&&(linkedInvite.status==='passed'||linkedInvite.status==='accepted'||linkedInvite.status==='expired'));
      return (
       <>
        <div className="welcome">
         <div>
-         <div className="eyebrow">Messages</div>
+         <div className="eyebrow">Encrypted Messages</div>
          <h1>Conversations.</h1>
-         <p>Chat with your active project team in real time, or use "Chat first" before forming a group.</p>
+         <p>End-to-end encrypted project rooms and "Chat first" invitation threads.</p>
         </div>
-        {project&&(
-         <div className="actions">
-          <button type="button" className="button light small" onClick={()=>setView('project')}>Back to My project</button>
-         </div>
-        )}
+        <div className="actions">
+         <button type="button" className="button ghost small" onClick={()=>navigateTo('invites')}>Invitations</button>
+         {project&&(
+          <button type="button" className="button light small" onClick={()=>navigateTo('project')}>Back to My project</button>
+         )}
+        </div>
        </div>
        {threads.length?(
         <div className="chat-layout">
@@ -4269,10 +4968,11 @@ export default function App(){
              onClick={()=>{
               setSelectedThread(t.id);
               if(isProj&&token&&t.projectId)loadProjectMessages(t.projectId,token,false);
+              if(!isProj&&token&&t.inviteId)loadInviteMessages(t.inviteId,token,false);
              }}
             >
              <span className="thread-title">{title}</span>
-             <small>{isProj?`Project chat · ${(t.members||[]).length} members`:'Chat first'}</small>
+             <small>{isProj?`🔒 Project · ${(t.members||[]).length} members`:'🔒 Chat first'}</small>
             </button>
            );
           })}
@@ -4280,32 +4980,94 @@ export default function App(){
          <section className="panel chat-panel">
           <div className="chat-head">
            <div>
-            <b>
-             {isLiveProjectThread
-              ? (project.name||'Active project')
-              : (activeThread?.members.filter(m=>m.id!==user.id).map(m=>m.username).join(', ')||'Conversation')}
-            </b>
+            <div className="chat-head-title">
+             <b>
+              {isLiveProjectThread
+               ? (project.name||'Active project')
+               : (activeThread?.members.filter(m=>m.id!==user.id).map(m=>m.username).join(', ')||'Conversation')}
+             </b>
+             <span className={`e2ee-pill${needsUnlock?' locked':roomMeta?.missingPublicKeyNames?.length?' warn':''}`} title={e2eeFingerprint?`Key fingerprint: ${e2eeFingerprint}`:'ECDH P-256 + AES-256-GCM'}>
+              {needsUnlock?'🔑 Key locked':roomMeta?.keyVersion?`🔒 End-to-end encrypted · v${roomMeta.keyVersion}`:'🔒 End-to-end encrypted'}
+             </span>
+            </div>
             <small>
              {isLiveProjectThread
               ? `Active team: ${project.members.map(m=>m.username).join(', ')}`
-              : 'Chat first  |  no active project'}
+              : 'Chat first · no active project formed yet'}
             </small>
            </div>
-           {isLiveProjectThread&&token&&(
+           {token&&(isLiveProjectThread||isInviteChatThread)&&(
             <button
              type="button"
              className="button ghost small"
              disabled={chatLoading}
-             onClick={()=>loadProjectMessages(project.id,token,false)}
+             onClick={()=>{
+              if(isLiveProjectThread)loadProjectMessages(project.id,token,false);
+              else if(isInviteChatThread)loadInviteMessages(activeThread.inviteId,token,false);
+             }}
             >
              {chatLoading?'Loading...':'Refresh'}
             </button>
            )}
           </div>
-          {isLiveProjectThread&&chatError&&<div className="chat-error-bar">{chatError}</div>}
+          {isInviteChatThread&&(linkedInvite?.idea||activeThread?.idea)&&(
+           <div className="chat-invite-pitch">
+            <div>
+             <div className="eyebrow">Invite pitch</div>
+             <p>{linkedInvite?.idea||activeThread.idea}</p>
+            </div>
+            {canAcceptLinkedInvite&&(
+             <div className="actions">
+              <button
+               type="button"
+               className="button light small"
+               disabled={respondingId===linkedInvite.id}
+               onClick={()=>respond(linkedInvite,'pass')}
+              >
+               {respondingId===linkedInvite.id?'Saving...':'Pass'}
+              </button>
+              <button
+               type="button"
+               className="button small"
+               disabled={respondingId===linkedInvite.id}
+               onClick={()=>respond(linkedInvite,'accept')}
+              >
+               {respondingId===linkedInvite.id?'Working...':(linkedInvite.projectId?'Request to join':'Accept & start')}
+              </button>
+             </div>
+            )}
+           </div>
+          )}
+          {needsUnlock&&(
+           <div className="chat-unlock-banner">
+            <div><b>Unlock your encryption key</b> to read or send encrypted messages in this browser session.</div>
+            <form className="chat-unlock-form" onSubmit={unlockWithPassphrase}>
+             <input
+              type="password"
+              value={e2eeUnlockPassword}
+              onChange={e=>setE2eeUnlockPassword(e.target.value)}
+              placeholder="Enter account password..."
+              disabled={e2eeUnlockBusy}
+             />
+             <button type="submit" className="button small" disabled={e2eeUnlockBusy||!e2eeUnlockPassword}>
+              {e2eeUnlockBusy?'Unlocking...':'Unlock'}
+             </button>
+             <button type="button" className="button ghost small" disabled={e2eeUnlockBusy||!e2eeUnlockPassword} onClick={resetChatKeyWithPassphrase}>
+              New key
+             </button>
+            </form>
+            {e2eeUnlockError&&<div className="tiny-muted" style={{color:'#8a2c24'}}>{e2eeUnlockError}</div>}
+           </div>
+          )}
+          {token&&!needsUnlock&&roomMeta?.missingPublicKeyNames?.length>0&&(
+           <div className="chat-unlock-banner">
+            <span>Waiting for {roomMeta.missingPublicKeyNames.join(', ')} to sign in once so their encryption key is registered.</span>
+           </div>
+          )}
+          {(isLiveProjectThread||isInviteChatThread)&&chatError&&<div className="chat-error-bar">{chatError}</div>}
           <div className="chat-log" ref={chatLogRef}>
-           {isLiveProjectThread&&chatLoading&&!shownMessages.length?(
-            <div className="chat-empty-state">Loading project messages...</div>
+           {(isLiveProjectThread||isInviteChatThread)&&chatLoading&&!shownMessages.length?(
+            <div className="chat-empty-state">Loading encrypted messages...</div>
            ):shownMessages.length?(
             shownMessages.map(m=>{
              if(m.kind==='system'){
@@ -4333,7 +5095,11 @@ export default function App(){
            ):(
             <div className="chat-empty-state">
              <b>No messages yet</b>
-             <span>Write the first message below to get the conversation going.</span>
+             <span>
+              {isInviteChatThread
+               ? 'Start an end-to-end encrypted chat to discuss scope before forming a team.'
+               : 'Write the first encrypted message below to get the conversation going.'}
+             </span>
             </div>
            )}
           </div>
@@ -4341,24 +5107,40 @@ export default function App(){
            <input
             value={message}
             maxLength={2000}
-            disabled={isLiveProjectThread&&chatSending}
+            disabled={chatSending||needsUnlock||isInviteClosed}
             onChange={e=>setMessage(e.target.value)}
-            placeholder="Write a message..."
+            placeholder={
+             isInviteClosed
+              ? 'This invitation is closed.'
+              : needsUnlock
+               ? 'Unlock your encryption key above first...'
+               : 'Write an encrypted message...'
+            }
            />
-           <button type="submit" className="button" disabled={(isLiveProjectThread&&chatSending)||!message.trim()}>
-            {isLiveProjectThread&&chatSending?'Sending...':'Send'}
+           <button type="submit" className="button" disabled={chatSending||needsUnlock||isInviteClosed||!message.trim()}>
+            {chatSending?'Encrypting...':'Send'}
            </button>
           </form>
           <div className="chat-safety">
-           {isLiveProjectThread&&token
-            ? (chatPersisted===false
-               ? 'Live team chat is synced across signed-in teammates this session. Create public.project_messages in Supabase to save history across restarts.'
-               : 'Live team chat is synced automatically with all current project members. Avoid sharing private contact details.')
-            : 'Demo / chat-first messages stay in this browser and are not end-to-end encrypted.'}
+           {token
+            ? (isLiveProjectThread
+               ? (chatPersisted===false
+                  ? 'End-to-end encrypted (ECDH P-256 + AES-256-GCM). Run the latest supabase/schema.sql to persist history across restarts.'
+                  : 'End-to-end encrypted (ECDH P-256 + AES-256-GCM). Only active project members hold the room key.')
+               : (inviteChatPersisted===false
+                  ? 'End-to-end encrypted (ECDH P-256 + AES-256-GCM) between sender and recipient. Run the latest supabase/schema.sql to save across restarts.'
+                  : 'End-to-end encrypted (ECDH P-256 + AES-256-GCM). Only you and the other invite participant can read these messages.'))
+            : 'Demo mode: messages are encrypted locally in your browser with Web Crypto AES-256-GCM.'}
           </div>
          </section>
         </div>
-       ):<div className="empty"><b>No conversations yet.</b><p className="muted">Accept an invitation to open your active project chat, or choose "Chat first" on an invite.</p></div>}
+       ):(
+        <div className="empty">
+         <b>No conversations yet.</b>
+         <p className="muted">Accept an invitation to open your active project chat, or choose "Chat first" on an invitation.</p>
+         <button type="button" className="button light small" onClick={()=>navigateTo('invites')}>Open Invitations</button>
+        </div>
+       )}
       </>
      );
     })()}
@@ -4420,7 +5202,7 @@ export default function App(){
            )}
            <div className="actions">
             {p.status==='active'&&!leftEarly&&(
-             <button type="button" className="button small" onClick={()=>setView('project')}>Open workspace</button>
+             <button type="button" className="button small" onClick={()=>navigateTo('project')}>Open workspace</button>
             )}
             {canContinue&&(
              <button type="button" className="button light small" onClick={()=>continueGroup(p)}>Continue with this group</button>
@@ -4487,7 +5269,7 @@ export default function App(){
        <button type="button" className="button ghost" onClick={()=>setModal('')}>Close</button>
        {!viewingSelf&&project&&!project.members.some(m=>m.id===selected.id)&&(
         (project.joinRequests||[]).some(j=>j.person?.id===selected.id)
-         ? <button type="button" className="button light" onClick={()=>{setModal('');setView('project');}}>View in vote queue</button>
+         ? <button type="button" className="button light" onClick={()=>{setModal('');navigateTo('project');}}>View in vote queue</button>
          : <button type="button" className="button light" disabled={nominateBusyId===selected.id} onClick={async()=>{await nominatePerson(selected);setModal('');}}>
             {nominateBusyId===selected.id?'Proposing...':'Propose for vote'}
            </button>

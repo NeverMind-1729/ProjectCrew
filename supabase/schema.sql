@@ -89,11 +89,42 @@ create table if not exists public.project_messages (
   id uuid primary key default gen_random_uuid(),
   project_id uuid not null references public.projects(id) on delete cascade,
   sender_id uuid references public.profiles(id) on delete set null,
-  body text not null check (char_length(trim(body)) between 1 and 2000),
+  body text not null check (char_length(trim(body)) between 1 and 12000),
   kind text not null default 'message' check (kind in ('message','system')),
   created_at timestamptz not null default now()
 );
 create index if not exists project_messages_project_created on public.project_messages(project_id,created_at asc);
+
+create table if not exists public.invite_messages (
+  id uuid primary key default gen_random_uuid(),
+  invite_id uuid not null references public.invites(id) on delete cascade,
+  sender_id uuid references public.profiles(id) on delete set null,
+  body text not null check (char_length(trim(body)) between 1 and 12000),
+  kind text not null default 'message' check (kind in ('message','system')),
+  created_at timestamptz not null default now()
+);
+create index if not exists invite_messages_invite_created on public.invite_messages(invite_id,created_at asc);
+
+create table if not exists public.user_chat_keys (
+  profile_id uuid primary key references public.profiles(id) on delete cascade,
+  public_key jsonb not null,
+  wrapped_private_key jsonb not null,
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.chat_room_keys (
+  room_type text not null check (room_type in ('project','invite')),
+  room_id uuid not null,
+  recipient_id uuid not null references public.profiles(id) on delete cascade,
+  key_version integer not null check (key_version >= 1),
+  sender_id uuid not null references public.profiles(id) on delete cascade,
+  sender_public_key jsonb not null,
+  iv text not null,
+  wrapped_key text not null,
+  created_at timestamptz not null default now(),
+  primary key (room_type, room_id, recipient_id, key_version)
+);
+create index if not exists chat_room_keys_room_recipient on public.chat_room_keys(room_type, room_id, recipient_id);
 
 create table if not exists public.project_close_votes (
   project_id uuid not null references public.projects(id) on delete cascade,
@@ -156,6 +187,9 @@ alter table public.invites enable row level security;
 alter table public.join_requests enable row level security;
 alter table public.join_votes enable row level security;
 alter table public.project_messages enable row level security;
+alter table public.invite_messages enable row level security;
+alter table public.user_chat_keys enable row level security;
+alter table public.chat_room_keys enable row level security;
 alter table public.project_close_votes enable row level security;
 alter table public.project_kick_proposals enable row level security;
 alter table public.project_kick_votes enable row level security;

@@ -18,6 +18,14 @@ import {
   redactTeamProfileForViewer,
   redactTeamMatchForViewer
 } from '../client/src/projectGovernance.js';
+import {
+  isValidE2EEEnvelope,
+  isValidPublicKeyJwk,
+  sanitizePublicKeyJwk,
+  isValidWrappedPrivateKeyBundle,
+  computeKeyFingerprint,
+  MAX_E2EE_ENVELOPE_CHARS
+} from '../client/src/e2ee.js';
 
 const app=express();
 app.set('trust proxy',1);
@@ -121,14 +129,19 @@ const isMissingTableError=err=>{
   return code==='42P01'||code==='PGRST205'||msg.includes('could not find the table')||(msg.includes('relation')&&msg.includes('does not exist'));
 };
 
-// Bounded server-memory fallback for project chat & governance votes if optional Supabase tables aren't created yet
+// Bounded server-memory fallback for project/invite chat, E2EE keys, & governance votes if optional Supabase tables aren't created yet
 const memoryProjectMessages=new Map();
+const memoryInviteMessages=new Map();
+const memoryUserChatKeys=new Map();
+const memoryRoomKeys=new Map();
+const memoryRoomMinKeyVersion=new Map();
 const memoryCloseVotes=new Map();
 const memoryKickProposals=new Map();
 const memoryLeftReasons=new Map();
 const MAX_MEMORY_PROJECTS=200;
 const MAX_MEMORY_MESSAGES_PER_PROJECT=500;
 const MAX_MEMORY_LEFT_REASONS=1000;
+const MAX_MEMORY_KEY_USERS=2000;
 
 function trimMap(map,maxSize){
   while(map.size>=maxSize){
@@ -593,6 +606,177 @@ async function formatProjectMessages(rows){
     kind:r.kind==='system'?'system':'message',
     createdAt:r.created_at
   }));
+}
+
+function pushMemoryInviteMessage(inviteId,entry){
+  if(!memoryInviteMessages.has(inviteId)){
+    trimMap(memoryInviteMessages,MAX_MEMORY_PROJECTS);
+    memoryInviteMessages.set(inviteId,[]);
+  }
+  const bucket=memoryInviteMessages.get(inviteId);
+  bucket.push(entry);
+  if(bucket.length>MAX_MEMORY_MESSAGES_PER_PROJECT){
+    bucket.splice(0,bucket.length-MAX_MEMORY_MESSAGES_PER_PROJECT);
+  }
+  return entry;
+}
+
+async function formatInviteMessages(rows){
+  const list=Array.isArray(rows)?rows:[];
+  const senderIds=[...new Set(list.map(r=>r.sender_id).filter(Boolean))];
+  let nameById=new Map();
+  if(senderIds.length){
+    const {data:profs}=await supabase
+      .from('profiles')
+      .select('id,username')
+      .in('id',senderIds);
+    nameById=new Map((profs||[]).map(p=>[p.id,p.username]));
+  }
+  return list.map(r=>({
+    id:r.id,
+    inviteId:r.invite_id,
+    senderId:r.sender_id||null,
+    senderName:r.kind==='system'?'ProjectCrew':(r.senderName||nameById.get(r.sender_id)||'Member'),
+    body:r.body,
+    kind:r.kind==='system'?'system':'message',
+    createdAt:r.created_at
+  }));
+}
+
+async function loadUserChatKeys(profileIds){
+  const ids=[...new Set((profileIds||[]).filter(Boolean))];
+  const map=new Map();
+  if(!ids.length)return map;
+  const {data,error}=await supabase
+    .from('user_chat_keys')
+    .select('profile_id,public_key,wrapped_private_key,updated_at')
+    .in('profile_id',ids);
+  if(error){
+    if(isMissingTableError(error)){
+      for(const id of ids){
+        const entry=memoryUserChatKeys.get(id);
+        if(entry)map.set(id,entry);
+      }
+      return map;
+    }
+    throw error;
+  }
+  for(const row of data||[]){
+    map.set(row.profile_id,{
+      publicKey:row.public_key,
+      wrappedPrivateKey:row.wrapped_private_key,
+      updatedAt:row.updated_at
+    });
+  }
+  return map;
+}
+
+async function upsertUserChatKey(profileId,publicKey,wrappedPrivateKey){
+  const now=new Date().toISOString();
+  const {error}=await supabase
+    .from('user_chat_keys')
+    .upsert({
+      profile_id:profileId,
+      public_key:publicKey,
+      wrapped_private_key:wrappedPrivateKey,
+      updated_at:now
+    },{onConflict:'profile_id'});
+  if(error){
+    if(isMissingTableError(error)){
+      if(!memoryUserChatKeys.has(profileId))trimMap(memoryUserChatKeys,MAX_MEMORY_KEY_USERS);
+      memoryUserChatKeys.set(profileId,{publicKey,wrappedPrivateKey,updatedAt:now});
+      return {publicKey,wrappedPrivateKey,updatedAt:now,persisted:false};
+    }
+    throw error;
+  }
+  return {publicKey,wrappedPrivateKey,updatedAt:now,persisted:true};
+}
+
+async function loadRoomKeys(roomType,roomId){
+  const {data,error}=await supabase
+    .from('chat_room_keys')
+    .select('room_type,room_id,recipient_id,key_version,sender_id,sender_public_key,iv,wrapped_key,created_at')
+    .eq('room_type',roomType)
+    .eq('room_id',roomId)
+    .order('key_version',{ascending:true});
+  if(error){
+    if(isMissingTableError(error)){
+      return {rows:memoryRoomKeys.get(`${roomType}:${roomId}`)||[],persisted:false};
+    }
+    throw error;
+  }
+  return {rows:data||[],persisted:true};
+}
+
+async function saveRoomKeys(roomType,roomId,entries){
+  if(!entries.length)return {persisted:true};
+  const payload=entries.map(e=>({
+    room_type:roomType,
+    room_id:roomId,
+    recipient_id:e.recipientId,
+    key_version:e.keyVersion,
+    sender_id:e.senderId,
+    sender_public_key:e.senderPublicKey,
+    iv:e.iv,
+    wrapped_key:e.wrappedKey
+  }));
+  const {error}=await supabase
+    .from('chat_room_keys')
+    .upsert(payload,{onConflict:'room_type,room_id,recipient_id,key_version'});
+  if(error){
+    if(isMissingTableError(error)){
+      const bucketKey=`${roomType}:${roomId}`;
+      const existing=memoryRoomKeys.get(bucketKey)||[];
+      const map=new Map(existing.map(r=>[`${r.recipient_id}:${r.key_version}`,r]));
+      const now=new Date().toISOString();
+      for(const row of payload){
+        map.set(`${row.recipient_id}:${row.key_version}`,{...row,created_at:now});
+      }
+      if(!memoryRoomKeys.has(bucketKey))trimMap(memoryRoomKeys,MAX_MEMORY_PROJECTS*2);
+      memoryRoomKeys.set(bucketKey,[...map.values()]);
+      return {persisted:false};
+    }
+    throw error;
+  }
+  return {persisted:true};
+}
+
+async function bumpProjectChatKeyEpoch(projectId){
+  if(!projectId)return;
+  const bucketKey=`project:${projectId}`;
+  const {rows}=await loadRoomKeys('project',projectId).catch(()=>({rows:[]}));
+  const highestExisting=rows.reduce((max,r)=>Math.max(max,Number(r.key_version||1)),0);
+  const prevMin=memoryRoomMinKeyVersion.get(bucketKey)||1;
+  const nextMin=Math.max(highestExisting,prevMin)+1;
+  if(!memoryRoomMinKeyVersion.has(bucketKey))trimMap(memoryRoomMinKeyVersion,MAX_MEMORY_PROJECTS*2);
+  memoryRoomMinKeyVersion.set(bucketKey,nextMin);
+}
+
+async function getChatRoomAccess(roomType,roomId,userId){
+  if(roomType==='project'){
+    const access=await requireActiveProjectMember(roomId,userId);
+    if(access.error)return access;
+    const {data:members,error:me}=await supabase
+      .from('project_members')
+      .select('profile_id')
+      .eq('project_id',roomId)
+      .is('left_at',null)
+      .order('joined_at',{ascending:true});
+    if(me)throw me;
+    const activeParticipantIds=(members||[]).map(m=>m.profile_id).filter(Boolean);
+    return {activeParticipantIds,project:access.project};
+  }
+  const {data:invite,error:ie}=await supabase
+    .from('invites')
+    .select('id,sender_id,recipient_id,status,project_id')
+    .eq('id',roomId)
+    .maybeSingle();
+  if(ie)throw ie;
+  if(!invite)return {error:404,message:'Invitation conversation not found.'};
+  if(invite.sender_id!==userId&&invite.recipient_id!==userId){
+    return {error:403,message:'Only invitation participants can access this conversation.'};
+  }
+  return {activeParticipantIds:[invite.sender_id,invite.recipient_id],invite};
 }
 
 async function requireActiveProjectMember(projectId,userId,{requireActiveProject=false}={}){
@@ -1674,28 +1858,6 @@ app.get('/api/invites',auth,asyncRoute(async(req,res)=>{
   res.json(await enrichInviteRows(data||[],req.userId));
 }));
 
-app.delete('/api/invites/:id',auth,asyncRoute(async(req,res)=>{
-  const idCheck=z.string().uuid().safeParse(req.params.id);
-  if(!idCheck.success)return fail(res,400,'Invalid invite ID.');
-  const {data:existing,error:findErr}=await supabase
-    .from('invites')
-    .select('id,status')
-    .eq('id',idCheck.data)
-    .eq('sender_id',req.userId)
-    .maybeSingle();
-  if(findErr)throw findErr;
-  if(!existing)return fail(res,404,'Invitation not found.');
-  if(existing.status!=='pending')return fail(res,409,'Only pending invitations can be withdrawn.');
-  const {error:delErr}=await supabase
-    .from('invites')
-    .delete()
-    .eq('id',existing.id)
-    .eq('sender_id',req.userId)
-    .eq('status','pending');
-  if(delErr)throw delErr;
-  res.json({ok:true,id:existing.id});
-}));
-
 app.post('/api/invites/:id/respond',auth,asyncRoute(async(req,res)=>{
   const idCheck=z.string().uuid().safeParse(req.params.id);
   if(!idCheck.success)return fail(res,400,'Invalid invite ID.');
@@ -1706,10 +1868,13 @@ app.post('/api/invites/:id/respond',auth,asyncRoute(async(req,res)=>{
     .select('*')
     .eq('id',idCheck.data)
     .eq('recipient_id',req.userId)
-    .eq('status','pending')
+    .in('status',['pending','chat_only'])
     .maybeSingle();
   if(error)throw error;
   if(!invite)return fail(res,404,'Invite not found.');
+  if(invite.status==='chat_only'&&choice.data==='chat_only'){
+    return res.json({status:'chat_only',project:null});
+  }
   let project=null;
   if(choice.data==='accept'){
     if(await currentProject(req.userId))return fail(res,409,'Finish or leave your current project before accepting.');
@@ -2148,6 +2313,234 @@ app.post('/api/projects/:id/join-requests/:requestId/vote',auth,asyncRoute(async
   });
 }));
 
+app.get('/api/me/chat-key',auth,asyncRoute(async(req,res)=>{
+  const keysMap=await loadUserChatKeys([req.userId]);
+  const entry=keysMap.get(req.userId)||null;
+  res.json({
+    publicKey:entry?.publicKey||null,
+    wrappedPrivateKey:entry?.wrappedPrivateKey||null,
+    fingerprint:entry?.publicKey?await computeKeyFingerprint(entry.publicKey):'',
+    updatedAt:entry?.updatedAt||null
+  });
+}));
+
+app.put('/api/me/chat-key',auth,asyncRoute(async(req,res)=>{
+  const rawPub=req.body?.publicKey;
+  const rawWrapped=req.body?.wrappedPrivateKey;
+  if(!isValidPublicKeyJwk(rawPub)){
+    return fail(res,400,'Invalid ECDH P-256 public key.');
+  }
+  if(!isValidWrappedPrivateKeyBundle(rawWrapped)){
+    return fail(res,400,'Invalid encrypted private key backup bundle.');
+  }
+  const cleanPub=sanitizePublicKeyJwk(rawPub);
+  const saved=await upsertUserChatKey(req.userId,cleanPub,rawWrapped);
+  res.json({
+    publicKey:saved.publicKey,
+    wrappedPrivateKey:saved.wrappedPrivateKey,
+    fingerprint:await computeKeyFingerprint(saved.publicKey),
+    updatedAt:saved.updatedAt,
+    persisted:saved.persisted
+  });
+}));
+
+app.get('/api/chat-keys/:roomType/:roomId',auth,asyncRoute(async(req,res)=>{
+  const roomTypeCheck=z.enum(['project','invite']).safeParse(req.params.roomType);
+  const roomIdCheck=z.string().uuid().safeParse(req.params.roomId);
+  if(!roomTypeCheck.success||!roomIdCheck.success){
+    return fail(res,400,'Invalid encrypted chat room identifier.');
+  }
+  const roomType=roomTypeCheck.data;
+  const roomId=roomIdCheck.data;
+  const access=await getChatRoomAccess(roomType,roomId,req.userId);
+  if(access.error)return fail(res,access.error,access.message);
+
+  const activeIds=access.activeParticipantIds;
+  const [profs,pubMap,roomKeysResult]=await Promise.all([
+    publicProfiles(activeIds),
+    loadUserChatKeys(activeIds),
+    loadRoomKeys(roomType,roomId)
+  ]);
+  const nameById=new Map(profs.map(p=>[p.id,p.username]));
+  const participants=await Promise.all(activeIds.map(async uid=>{
+    const keyEntry=pubMap.get(uid);
+    const pub=keyEntry?.publicKey||null;
+    return {
+      userId:uid,
+      username:nameById.get(uid)||'Member',
+      publicKey:pub,
+      fingerprint:pub?await computeKeyFingerprint(pub):''
+    };
+  }));
+
+  const activeSet=new Set(activeIds);
+  const allRows=roomKeysResult.rows||[];
+  const myKeys=allRows
+    .filter(r=>r.recipient_id===req.userId)
+    .map(r=>({
+      keyVersion:Number(r.key_version),
+      senderId:r.sender_id,
+      senderPublicKey:r.sender_public_key,
+      iv:r.iv,
+      wrappedKey:r.wrapped_key,
+      createdAt:r.created_at
+    }));
+
+  const participantKeyVersions={};
+  let highestKeyVersion=0;
+  for(const uid of activeIds)participantKeyVersions[uid]=[];
+  for(const row of allRows){
+    const kv=Number(row.key_version||1);
+    if(kv>highestKeyVersion)highestKeyVersion=kv;
+    if(activeSet.has(row.recipient_id)){
+      participantKeyVersions[row.recipient_id].push(kv);
+    }
+  }
+  const minRequiredKeyVersion=Math.max(1,memoryRoomMinKeyVersion.get(`${roomType}:${roomId}`)||1);
+  res.json({
+    roomType,
+    roomId,
+    myKeys,
+    participants,
+    participantKeyVersions,
+    highestKeyVersion,
+    minRequiredKeyVersion,
+    persisted:roomKeysResult.persisted
+  });
+}));
+
+app.post('/api/chat-keys/:roomType/:roomId/share',auth,asyncRoute(async(req,res)=>{
+  const roomTypeCheck=z.enum(['project','invite']).safeParse(req.params.roomType);
+  const roomIdCheck=z.string().uuid().safeParse(req.params.roomId);
+  if(!roomTypeCheck.success||!roomIdCheck.success){
+    return fail(res,400,'Invalid encrypted chat room identifier.');
+  }
+  const roomType=roomTypeCheck.data;
+  const roomId=roomIdCheck.data;
+  const access=await getChatRoomAccess(roomType,roomId,req.userId);
+  if(access.error)return fail(res,access.error,access.message);
+  if(roomType==='project'&&access.project?.status!=='active'){
+    return fail(res,409,'This project is no longer active.');
+  }
+  if(roomType==='invite'&&(access.invite?.status==='passed'||access.invite?.status==='expired')){
+    return fail(res,409,'This invitation is closed.');
+  }
+
+  const parsed=z.object({
+    entries:z.array(z.object({
+      recipientId:z.string().uuid(),
+      keyVersion:z.number().int().min(1).max(1000000),
+      senderPublicKey:z.any(),
+      iv:z.string().min(12).max(128),
+      wrappedKey:z.string().min(16).max(512)
+    })).min(1).max(100)
+  }).safeParse(req.body);
+  if(!parsed.success)return fail(res,400,'Invalid wrapped room key entries.');
+
+  const activeSet=new Set(access.activeParticipantIds);
+  const cleanEntries=[];
+  for(const entry of parsed.data.entries){
+    if(!activeSet.has(entry.recipientId)){
+      return fail(res,403,'Room keys can only be shared with active conversation participants.');
+    }
+    if(!isValidPublicKeyJwk(entry.senderPublicKey)){
+      return fail(res,400,'Invalid sender public key.');
+    }
+    cleanEntries.push({
+      recipientId:entry.recipientId,
+      keyVersion:entry.keyVersion,
+      senderId:req.userId,
+      senderPublicKey:sanitizePublicKeyJwk(entry.senderPublicKey),
+      iv:entry.iv,
+      wrappedKey:entry.wrappedKey
+    });
+  }
+  const result=await saveRoomKeys(roomType,roomId,cleanEntries);
+  res.status(201).json({ok:true,count:cleanEntries.length,persisted:result.persisted});
+}));
+
+app.get('/api/invites/:id/messages',auth,asyncRoute(async(req,res)=>{
+  const inviteId=z.string().uuid().safeParse(req.params.id);
+  if(!inviteId.success)return fail(res,400,'Invalid invite ID.');
+  const access=await getChatRoomAccess('invite',inviteId.data,req.userId);
+  if(access.error)return fail(res,access.error,access.message);
+
+  const limitRaw=Number(req.query.limit||120);
+  const limit=Number.isFinite(limitRaw)?Math.max(1,Math.min(200,Math.floor(limitRaw))):120;
+  const afterRaw=typeof req.query.after==='string'?req.query.after.trim():'';
+  const afterValid=afterRaw&&!Number.isNaN(Date.parse(afterRaw))?new Date(afterRaw).toISOString():null;
+
+  let query=supabase
+    .from('invite_messages')
+    .select('id,invite_id,sender_id,body,kind,created_at')
+    .eq('invite_id',inviteId.data)
+    .order('created_at',{ascending:true})
+    .limit(limit);
+  if(afterValid)query=query.gt('created_at',afterValid);
+
+  const {data,error}=await query;
+  if(error){
+    if(isMissingTableError(error)){
+      const rows=(memoryInviteMessages.get(inviteId.data)||[])
+        .filter(m=>!afterValid||m.created_at>afterValid)
+        .slice(-limit);
+      const formatted=await formatInviteMessages(rows);
+      return res.json({messages:formatted,persisted:false,inviteStatus:access.invite.status});
+    }
+    throw error;
+  }
+  const formatted=await formatInviteMessages(data||[]);
+  res.json({messages:formatted,persisted:true,inviteStatus:access.invite.status});
+}));
+
+app.post('/api/invites/:id/messages',auth,rateLimit('invite-chat',45,60*1000),asyncRoute(async(req,res)=>{
+  const inviteId=z.string().uuid().safeParse(req.params.id);
+  if(!inviteId.success)return fail(res,400,'Invalid invite ID.');
+  const parsed=z.object({body:z.string().trim().min(1,'Write a message first.').max(MAX_E2EE_ENVELOPE_CHARS,'Message envelope too large.')}).safeParse(req.body);
+  if(!parsed.success)return fail(res,400,parsed.error.issues[0]?.message||'Write a message first.');
+  if(!isValidE2EEEnvelope(parsed.data.body)){
+    return fail(res,400,'Messages must be end-to-end encrypted.');
+  }
+
+  const access=await getChatRoomAccess('invite',inviteId.data,req.userId);
+  if(access.error)return fail(res,access.error,access.message);
+  if(access.invite.status==='passed'||access.invite.status==='expired'){
+    return fail(res,409,'This invitation is closed.');
+  }
+  if(access.invite.status==='pending'){
+    await supabase
+      .from('invites')
+      .update({status:'chat_only',responded_at:new Date().toISOString()})
+      .eq('id',inviteId.data)
+      .eq('status','pending');
+  }
+
+  const {data,error}=await supabase
+    .from('invite_messages')
+    .insert({invite_id:inviteId.data,sender_id:req.userId,body:parsed.data.body,kind:'message'})
+    .select('id,invite_id,sender_id,body,kind,created_at')
+    .single();
+  if(error){
+    if(isMissingTableError(error)){
+      const {data:prof}=await supabase.from('profiles').select('username').eq('id',req.userId).maybeSingle();
+      const entry=pushMemoryInviteMessage(inviteId.data,{
+        id:crypto.randomUUID(),
+        invite_id:inviteId.data,
+        sender_id:req.userId,
+        senderName:prof?.username||'Member',
+        body:parsed.data.body,
+        kind:'message',
+        created_at:new Date().toISOString()
+      });
+      const [formatted]=await formatInviteMessages([entry]);
+      return res.status(201).json({message:formatted,persisted:false});
+    }
+    throw error;
+  }
+  const [formatted]=await formatInviteMessages([data]);
+  res.status(201).json({message:formatted,persisted:true});
+}));
+
 app.get('/api/projects/:id/messages',auth,asyncRoute(async(req,res)=>{
   const projectId=z.string().uuid().safeParse(req.params.id);
   if(!projectId.success)return fail(res,400,'Invalid project ID.');
@@ -2184,8 +2577,11 @@ app.get('/api/projects/:id/messages',auth,asyncRoute(async(req,res)=>{
 app.post('/api/projects/:id/messages',auth,rateLimit('project-chat',45,60*1000),asyncRoute(async(req,res)=>{
   const projectId=z.string().uuid().safeParse(req.params.id);
   if(!projectId.success)return fail(res,400,'Invalid project ID.');
-  const parsed=z.object({body:z.string().trim().min(1,'Write a message first.').max(2000,'Messages can be up to 2,000 characters.')}).safeParse(req.body);
+  const parsed=z.object({body:z.string().trim().min(1,'Write a message first.').max(MAX_E2EE_ENVELOPE_CHARS,'Message envelope too large.')}).safeParse(req.body);
   if(!parsed.success)return fail(res,400,parsed.error.issues[0]?.message||'Write a message first.');
+  if(!isValidE2EEEnvelope(parsed.data.body)){
+    return fail(res,400,'Messages must be end-to-end encrypted.');
+  }
   const access=await requireActiveProjectMember(projectId.data,req.userId,{requireActiveProject:true});
   if(access.error)return fail(res,access.error,access.message);
 
@@ -2271,7 +2667,8 @@ app.post('/api/projects/:id/leave',auth,asyncRoute(async(req,res)=>{
   const leftAt=await markMemberLeft(projectId.data,req.userId,'left');
   await Promise.all([
     removeMemberCloseVote(projectId.data,req.userId),
-    cleanupKickVotesForDepartedMember(projectId.data,req.userId)
+    cleanupKickVotesForDepartedMember(projectId.data,req.userId),
+    bumpProjectChatKeyEpoch(projectId.data)
   ]);
 
   const {data:leaver}=await supabase.from('profiles').select('username').eq('id',req.userId).maybeSingle();
@@ -2455,7 +2852,8 @@ app.post('/api/projects/:id/kick-votes/:proposalId/vote',auth,asyncRoute(async(r
     await markMemberLeft(projectId.data,proposal.target_id,'kicked');
     await Promise.all([
       removeMemberCloseVote(projectId.data,proposal.target_id),
-      cleanupKickVotesForDepartedMember(projectId.data,proposal.target_id)
+      cleanupKickVotesForDepartedMember(projectId.data,proposal.target_id),
+      bumpProjectChatKeyEpoch(projectId.data)
     ]);
     await postProjectSystemMessage(
       projectId.data,
