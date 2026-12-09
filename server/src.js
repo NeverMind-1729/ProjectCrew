@@ -31,18 +31,37 @@ import {
 const app=express();
 app.set('trust proxy',1);
 
+function isHttpsRequest(req){
+  const xfProto=String(req.headers['x-forwarded-proto']||'').split(',')[0].trim().toLowerCase();
+  return Boolean(req.secure||xfProto==='https');
+}
+
+function getRequestOrigin(req){
+  const xfHost=String(req.headers['x-forwarded-host']||'').split(',')[0].trim();
+  const host=xfHost||req.get('host')||'';
+  if(!host)return '';
+  return `${isHttpsRequest(req)?'https':'http'}://${host}`.toLowerCase();
+}
+
 const allowedOrigins=new Set(
-  [process.env.WEB_ORIGIN,process.env.CLIENT_URL,'http://localhost:3000']
+  [process.env.WEB_ORIGIN,process.env.CLIENT_URL,'http://localhost:3000','http://127.0.0.1:3000']
     .filter(Boolean)
-    .map(value=>value.trim().replace(/\/+$/,''))
+    .map(value=>value.trim().replace(/\/+$/,'').toLowerCase())
 );
-app.use(cors({
-  origin(origin,callback){
-    if(!origin)return callback(null,true);
-    const normalized=origin.replace(/\/+$/,'');
-    if(allowedOrigins.has(normalized))return callback(null,true);
-    return callback(null,false);
+app.use(cors((req,callback)=>{
+  const origin=String(req.headers.origin||'').trim().replace(/\/+$/,'');
+  if(!origin)return callback(null,{origin:false,credentials:true});
+  const normalized=origin.toLowerCase();
+  const sameOrigin=getRequestOrigin(req);
+  if(allowedOrigins.has(normalized)||(sameOrigin&&normalized===sameOrigin)){
+    return callback(null,{
+      origin:true,
+      credentials:true,
+      methods:['GET','POST','PUT','PATCH','DELETE','OPTIONS'],
+      allowedHeaders:['Content-Type','Authorization','X-Requested-With']
+    });
   }
+  return callback(null,{origin:false});
 }));
 app.use(express.json({limit:'300kb'}));
 
@@ -160,8 +179,14 @@ function trimMap(map,maxSize){
   }
 }
 
-function recordJoinRequestMeta(requestId,projectId,candidateId,origin,proposedBy=null){
-  const meta={origin:origin==='proposal'?'proposal':'applicant',proposedBy:proposedBy||null};
+function recordJoinRequestMeta(requestId,projectId,candidateId,origin,proposedBy=null,idea=null){
+  const prevById=requestId?memoryJoinRequestMeta.get(requestId):null;
+  const prevByPair=(projectId&&candidateId)?memoryJoinRequestMetaByPair.get(`${projectId}:${candidateId}`):null;
+  const meta={
+    origin:origin==='proposal'?'proposal':'applicant',
+    proposedBy:proposedBy||null,
+    idea:typeof idea==='string'&&idea.trim()?idea.trim():(prevById?.idea||prevByPair?.idea||null)
+  };
   if(requestId){
     trimMap(memoryJoinRequestMeta,MAX_MEMORY_LEFT_REASONS);
     memoryJoinRequestMeta.set(requestId,meta);
@@ -187,6 +212,14 @@ function resolveJoinRequestProposer(reqRow,projectId){
   if(byId?.proposedBy)return byId.proposedBy;
   const byPair=reqRow?.candidate_id?memoryJoinRequestMetaByPair.get(`${projectId}:${reqRow.candidate_id}`):null;
   return byPair?.proposedBy||null;
+}
+
+function resolveJoinRequestIdea(reqRow,projectId){
+  if(typeof reqRow?.idea==='string'&&reqRow.idea.trim())return reqRow.idea.trim();
+  const byId=reqRow?.id?memoryJoinRequestMeta.get(reqRow.id):null;
+  if(byId?.idea)return byId.idea;
+  const byPair=reqRow?.candidate_id?memoryJoinRequestMetaByPair.get(`${projectId}:${reqRow.candidate_id}`):null;
+  return byPair?.idea||null;
 }
 
 function recordMemoryLeftReason(projectId,profileId,reason){
@@ -1174,7 +1207,7 @@ async function requireActiveProjectMember(projectId,userId,{requireActiveProject
   return {project:proj};
 }
 
-async function upsertJoinRequestRow({projectId,candidateId,origin='applicant',proposedBy=null}){
+async function upsertJoinRequestRow({projectId,candidateId,origin='applicant',proposedBy=null,idea=null}){
   let res=await supabase
     .from('join_requests')
     .upsert(
@@ -1191,7 +1224,7 @@ async function upsertJoinRequestRow({projectId,candidateId,origin='applicant',pr
       .single();
   }
   if(res.error)throw res.error;
-  recordJoinRequestMeta(res.data.id,projectId,candidateId,origin,proposedBy);
+  recordJoinRequestMeta(res.data.id,projectId,candidateId,origin,proposedBy,idea);
   return {
     ...res.data,
     origin:resolveJoinRequestOrigin(res.data,projectId),
@@ -1199,7 +1232,7 @@ async function upsertJoinRequestRow({projectId,candidateId,origin='applicant',pr
   };
 }
 
-async function createApprovedProposalInvite({projectId,candidateId,proposerId,memberIds,yes,total,requesterId}){
+async function createApprovedProposalInvite({projectId,candidateId,proposerId,memberIds,yes,total,requesterId,customIdea=''}){
   const {data:proj}=await supabase
     .from('projects')
     .select('id,name,idea,status')
@@ -1223,7 +1256,9 @@ async function createApprovedProposalInvite({projectId,candidateId,proposerId,me
   if(!invRow){
     const projName=proj?.name||'our project';
     const projIdea=String(proj?.idea||'').trim();
-    const ideaText=`Team proposal approved (${yes}/${total} yes) to invite you to "${projName}"${projIdea?`: ${projIdea}`:''}`.slice(0,500);
+    const cleanCustom=String(customIdea||'').trim();
+    const defaultIdea=`Team proposal approved (${yes}/${total} yes) to invite you to "${projName}"${projIdea?`: ${projIdea}`:''}`.slice(0,500);
+    const ideaText=cleanCustom.length>=10?cleanCustom.slice(0,500):defaultIdea;
     const {data:inserted,error:insErr}=await supabase
       .from('invites')
       .insert({
@@ -1318,7 +1353,8 @@ async function evaluateJoinRequestVote(projectId,requestId,requesterId=null){
         memberIds,
         yes,
         total,
-        requesterId
+        requesterId,
+        customIdea:resolveJoinRequestIdea(request,projectId)||''
       });
       await postProjectSystemMessage(
         projectId,
@@ -2232,6 +2268,194 @@ app.use('/api',(req,res,next)=>{
   next();
 });
 
+const SESSION_COOKIE_NAME='pc_session';
+const SESSION_MAX_AGE_MS=30*24*60*60*1000;
+const serverSessions=new Map();
+const inflightRefreshes=new Map();
+let ephemeralSessionSecret=null;
+
+function getSessionSecretKey(){
+  const configured=(process.env.SESSION_SECRET||process.env.JWT_SECRET||'').trim();
+  if(configured.length>=16){
+    return crypto.createHash('sha256').update(`pc-session:${configured}`).digest();
+  }
+  if(SUPABASE_SERVICE_ROLE_KEY){
+    return Buffer.from(crypto.hkdfSync('sha256',SUPABASE_SERVICE_ROLE_KEY,'projectcrew-session-v1','pc_session_aes256gcm',32));
+  }
+  if(!ephemeralSessionSecret)ephemeralSessionSecret=crypto.randomBytes(32);
+  return ephemeralSessionSecret;
+}
+
+function sealSessionCookie(payload){
+  const key=getSessionSecretKey();
+  const iv=crypto.randomBytes(12);
+  const cipher=crypto.createCipheriv('aes-256-gcm',key,iv);
+  const data=Buffer.from(JSON.stringify(payload),'utf8');
+  const encrypted=Buffer.concat([cipher.update(data),cipher.final()]);
+  const tag=cipher.getAuthTag();
+  return `v1.${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
+}
+
+function unsealSessionCookie(raw){
+  if(typeof raw!=='string'||!raw.startsWith('v1.'))return null;
+  const parts=raw.split('.');
+  if(parts.length!==4)return null;
+  try{
+    const iv=Buffer.from(parts[1],'base64url');
+    const tag=Buffer.from(parts[2],'base64url');
+    const ciphertext=Buffer.from(parts[3],'base64url');
+    if(iv.length!==12||tag.length!==16)return null;
+    const decipher=crypto.createDecipheriv('aes-256-gcm',getSessionSecretKey(),iv);
+    decipher.setAuthTag(tag);
+    const plain=Buffer.concat([decipher.update(ciphertext),decipher.final()]).toString('utf8');
+    const parsed=JSON.parse(plain);
+    if(!parsed||typeof parsed.sid!=='string'||typeof parsed.rt!=='string')return null;
+    return parsed;
+  }catch{
+    return null;
+  }
+}
+
+function parseCookies(req){
+  const header=String(req.headers.cookie||'');
+  const out={};
+  if(!header)return out;
+  for(const part of header.split(';')){
+    const idx=part.indexOf('=');
+    if(idx<=0)continue;
+    const k=part.slice(0,idx).trim();
+    const v=part.slice(idx+1).trim();
+    if(k)out[k]=decodeURIComponent(v);
+  }
+  return out;
+}
+
+function appendSetCookieHeader(res,cookieLine){
+  const prev=res.getHeader('Set-Cookie');
+  if(!prev){
+    res.setHeader('Set-Cookie',cookieLine);
+  }else if(Array.isArray(prev)){
+    res.setHeader('Set-Cookie',[...prev,cookieLine]);
+  }else{
+    res.setHeader('Set-Cookie',[prev,cookieLine]);
+  }
+}
+
+function writeSessionCookie(req,res,{sid,refreshToken,userId}){
+  const https=isHttpsRequest(req);
+  const sealed=sealSessionCookie({sid,rt:refreshToken,uid:userId,iat:Date.now()});
+  const attrs=[
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(sealed)}`,
+    'Path=/',
+    `Max-Age=${Math.floor(SESSION_MAX_AGE_MS/1000)}`,
+    'HttpOnly',
+    https?'SameSite=None':'SameSite=Lax',
+    ...(https?['Secure','Partitioned']:[])
+  ];
+  appendSetCookieHeader(res,attrs.join('; '));
+}
+
+function clearSessionCookie(req,res){
+  const https=isHttpsRequest(req);
+  const attrs=[
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'Max-Age=0',
+    'HttpOnly',
+    https?'SameSite=None':'SameSite=Lax',
+    ...(https?['Secure','Partitioned']:[])
+  ];
+  appendSetCookieHeader(res,attrs.join('; '));
+}
+
+function verifyCookieMutationOrigin(req){
+  const origin=String(req.headers.origin||'').trim().replace(/\/+$/,'').toLowerCase();
+  const sameOrigin=getRequestOrigin(req);
+  if(origin){
+    if(sameOrigin&&origin===sameOrigin)return true;
+    if(allowedOrigins.has(origin))return true;
+    return false;
+  }
+  const referer=String(req.headers.referer||'').trim();
+  if(referer){
+    try{
+      const refOrigin=new URL(referer).origin.toLowerCase();
+      if((sameOrigin&&refOrigin===sameOrigin)||allowedOrigins.has(refOrigin))return true;
+      return false;
+    }catch{
+      return false;
+    }
+  }
+  return req.get('x-requested-with')==='ProjectCrew';
+}
+
+function recordServerSession({sid=crypto.randomUUID(),userId,refreshToken,accessToken,expiresAt}){
+  if(!refreshToken)return sid;
+  if(!serverSessions.has(sid))trimMap(serverSessions,5000);
+  serverSessions.set(sid,{
+    sid,
+    userId,
+    refreshToken,
+    accessToken:accessToken||null,
+    expiresAt:expiresAt||null,
+    updatedAt:Date.now()
+  });
+  return sid;
+}
+
+async function resolveOrRefreshSession({sid,cookieRefreshToken,forceRefresh=false}){
+  const stored=sid?serverSessions.get(sid):null;
+  const activeSid=sid||crypto.randomUUID();
+  const nowSec=Math.floor(Date.now()/1000);
+
+  if(!forceRefresh&&stored?.accessToken&&stored?.expiresAt&&Number(stored.expiresAt)-nowSec>90){
+    const {data:uData,error:uErr}=await supabase.auth.getUser(stored.accessToken).catch(()=>({data:null,error:true}));
+    if(!uErr&&uData?.user){
+      return {
+        sid:activeSid,
+        user:uData.user,
+        accessToken:stored.accessToken,
+        refreshToken:stored.refreshToken,
+        expiresAt:stored.expiresAt
+      };
+    }
+  }
+
+  if(inflightRefreshes.has(activeSid)){
+    return inflightRefreshes.get(activeSid);
+  }
+
+  const refreshToken=stored?.refreshToken||cookieRefreshToken;
+  if(!refreshToken)return null;
+
+  const task=(async()=>{
+    const {data,error}=await runAuthAction(client=>client.auth.refreshSession({refresh_token:refreshToken}));
+    if(error||!data?.session?.access_token||!data?.user){
+      if(sid)serverSessions.delete(sid);
+      return null;
+    }
+    const nextSid=recordServerSession({
+      sid:activeSid,
+      userId:data.user.id,
+      refreshToken:data.session.refresh_token||refreshToken,
+      accessToken:data.session.access_token,
+      expiresAt:data.session.expires_at
+    });
+    return {
+      sid:nextSid,
+      user:data.user,
+      accessToken:data.session.access_token,
+      refreshToken:data.session.refresh_token||refreshToken,
+      expiresAt:data.session.expires_at
+    };
+  })().finally(()=>{
+    inflightRefreshes.delete(activeSid);
+  });
+
+  inflightRefreshes.set(activeSid,task);
+  return task;
+}
+
 // Direct account creation (email verification skipped for now; confirmed via server admin API)
 app.post('/api/auth/register',rateLimit('register',15,15*60*1000),asyncRoute(async(req,res)=>{
   const input=z.object({
@@ -2300,10 +2524,17 @@ app.post('/api/auth/register',rateLimit('register',15,15*60*1000),asyncRoute(asy
     });
   }
 
-  const profile=await buildOwnProfileResponse(signInData.user||authUser,safeProfile(profileRow));
+  const signedUser=signInData.user||authUser;
+  const sid=recordServerSession({
+    userId:signedUser.id,
+    refreshToken:signInData.session.refresh_token,
+    accessToken:signInData.session.access_token,
+    expiresAt:signInData.session.expires_at
+  });
+  writeSessionCookie(req,res,{sid,refreshToken:signInData.session.refresh_token,userId:signedUser.id});
+  const profile=await buildOwnProfileResponse(signedUser,safeProfile(profileRow));
   return res.status(201).json({
     token:signInData.session.access_token,
-    refreshToken:signInData.session.refresh_token,
     expiresAt:signInData.session.expires_at,
     profile
   });
@@ -2335,30 +2566,88 @@ app.post('/api/auth/login',rateLimit('login',25,15*60*1000),asyncRoute(async(req
   }
 
   const ensured=await ensureProfileForAuthUser(data.user);
+  const sid=recordServerSession({
+    userId:data.user.id,
+    refreshToken:data.session.refresh_token,
+    accessToken:data.session.access_token,
+    expiresAt:data.session.expires_at
+  });
+  writeSessionCookie(req,res,{sid,refreshToken:data.session.refresh_token,userId:data.user.id});
   res.json({
     token:data.session.access_token,
-    refreshToken:data.session.refresh_token,
     expiresAt:data.session.expires_at,
     profile:await buildOwnProfileResponse(data.user,ensured)
   });
 }));
 
-app.post('/api/auth/refresh',rateLimit('refresh',40,15*60*1000),asyncRoute(async(req,res)=>{
-  const parsed=z.object({refreshToken:z.string().trim().min(10).max(4096)}).safeParse(req.body);
-  if(!parsed.success)return fail(res,400,'Missing refresh token.');
-  const {data,error}=await runAuthAction(client=>client.auth.refreshSession({refresh_token:parsed.data.refreshToken}));
-  if(error||!data?.session?.access_token){
+app.get('/api/auth/session',asyncRoute(async(req,res)=>{
+  const cookies=parseCookies(req);
+  const cookieData=unsealSessionCookie(cookies[SESSION_COOKIE_NAME]);
+  if(!cookieData){
+    return res.json({authenticated:false});
+  }
+  const restored=await resolveOrRefreshSession({
+    sid:cookieData.sid,
+    cookieRefreshToken:cookieData.rt,
+    forceRefresh:false
+  });
+  if(!restored){
+    clearSessionCookie(req,res);
+    return res.json({authenticated:false});
+  }
+  writeSessionCookie(req,res,{
+    sid:restored.sid,
+    refreshToken:restored.refreshToken,
+    userId:restored.user.id
+  });
+  const ensured=await ensureProfileForAuthUser(restored.user);
+  res.json({
+    authenticated:true,
+    token:restored.accessToken,
+    expiresAt:restored.expiresAt,
+    profile:await buildOwnProfileResponse(restored.user,ensured)
+  });
+}));
+
+app.post('/api/auth/refresh',rateLimit('refresh',60,15*60*1000),asyncRoute(async(req,res)=>{
+  const cookies=parseCookies(req);
+  const cookieData=unsealSessionCookie(cookies[SESSION_COOKIE_NAME]);
+  const bodyToken=typeof req.body?.refreshToken==='string'?req.body.refreshToken.trim():'';
+  if(cookieData&&!bodyToken&&!verifyCookieMutationOrigin(req)){
+    return fail(res,403,'Cross-origin session refresh rejected.');
+  }
+  if(!cookieData&&bodyToken.length<10){
+    return fail(res,401,'No active session to refresh.');
+  }
+  const restored=cookieData
+    ? await resolveOrRefreshSession({sid:cookieData.sid,cookieRefreshToken:cookieData.rt,forceRefresh:true})
+    : await resolveOrRefreshSession({sid:crypto.randomUUID(),cookieRefreshToken:bodyToken,forceRefresh:true});
+  if(!restored){
+    clearSessionCookie(req,res);
     return fail(res,401,'Session expired. Please sign in again.');
   }
+  writeSessionCookie(req,res,{
+    sid:restored.sid,
+    refreshToken:restored.refreshToken,
+    userId:restored.user.id
+  });
   res.json({
-    token:data.session.access_token,
-    refreshToken:data.session.refresh_token,
-    expiresAt:data.session.expires_at
+    token:restored.accessToken,
+    expiresAt:restored.expiresAt
   });
 }));
 
 app.post('/api/auth/logout',asyncRoute(async(req,res)=>{
   const token=extractBearer(req);
+  const cookies=parseCookies(req);
+  const cookieData=unsealSessionCookie(cookies[SESSION_COOKIE_NAME]);
+  if(cookieData&&!token&&!verifyCookieMutationOrigin(req)){
+    return fail(res,403,'Cross-origin logout rejected.');
+  }
+  if(cookieData?.sid){
+    serverSessions.delete(cookieData.sid);
+  }
+  clearSessionCookie(req,res);
   if(token){
     await supabase.auth.admin.signOut(token,'local').catch(()=>{});
   }
@@ -2960,7 +3249,10 @@ app.post('/api/invites/:id/respond',auth,asyncRoute(async(req,res)=>{
 
     if(choice.data==='pass'){
       if(isApprovedProposal&&prevJr?.id){
-        await supabase.from('join_requests').update({status:'candidate_declined'}).eq('id',prevJr.id);
+        const {error:decErr}=await supabase.from('join_requests').update({status:'candidate_declined'}).eq('id',prevJr.id);
+        if(decErr&&isCheckViolationError(decErr)){
+          await supabase.from('join_requests').update({status:'not_selected'}).eq('id',prevJr.id);
+        }
         const [recipientProf]=await publicProfiles([req.userId],req.userId);
         await postProjectSystemMessage(
           invite.project_id,
@@ -3254,16 +3546,33 @@ app.get('/api/projects/history',auth,asyncRoute(async(req,res)=>{
   res.json({projects:items,pendingRatingsTotal});
 }));
 
+async function loadProjectTeamInvites(projectId,viewerId){
+  const [{data:rows,error},blocks]=await Promise.all([
+    supabase
+      .from('invites')
+      .select('*')
+      .eq('project_id',projectId)
+      .in('status',['pending','chat_only','accepted','passed'])
+      .order('created_at',{ascending:false})
+      .limit(30),
+    loadBlockRelations(viewerId)
+  ]);
+  if(error)throw error;
+  const visible=(rows||[]).filter(r=>!blocks.eitherBlocked.has(r.recipient_id)&&!blocks.eitherBlocked.has(r.sender_id));
+  return enrichInviteRows(visible,viewerId);
+}
+
 app.get('/api/projects/current',auth,asyncRoute(async(req,res)=>{
   const p=await currentProject(req.userId);
   if(!p)return res.json(null);
   const [team]=await loadActiveTeams([p.id],req.userId);
   if(!team)return res.json(null);
   const activeIds=team.members.map(m=>m.id);
-  const [closeVotesMap,kickProposals,historyList]=await Promise.all([
+  const [closeVotesMap,kickProposals,historyList,teamInvites]=await Promise.all([
     getCloseVotesMap(p.id),
     enrichKickProposals(p.id,activeIds,req.userId).catch(()=>[]),
-    buildProjectHistoryForUser(req.userId,[p.id]).catch(()=>[])
+    buildProjectHistoryForUser(req.userId,[p.id]).catch(()=>[]),
+    loadProjectTeamInvites(p.id,req.userId).catch(()=>[])
   ]);
   const hist=historyList[0]||null;
   const closeVote=evaluateCloseVotes(closeVotesMap,activeIds);
@@ -3277,8 +3586,17 @@ app.get('/api/projects/current',auth,asyncRoute(async(req,res)=>{
     myMembership:hist?.myMembership||null,
     closeVote,
     kickProposals,
-    kickThreshold:kickVoteThreshold(activeIds.length)
+    kickThreshold:kickVoteThreshold(activeIds.length),
+    teamInvites
   });
+}));
+
+app.get('/api/projects/:id/invites',auth,asyncRoute(async(req,res)=>{
+  const idCheck=z.string().uuid().safeParse(req.params.id);
+  if(!idCheck.success)return fail(res,400,'Invalid project ID.');
+  const access=await requireActiveProjectMember(idCheck.data,req.userId);
+  if(access.error)return fail(res,access.error,access.message);
+  res.json(await loadProjectTeamInvites(idCheck.data,req.userId));
 }));
 
 app.get('/api/projects/:id/join-requests',auth,asyncRoute(async(req,res)=>{
@@ -3312,6 +3630,8 @@ app.get('/api/projects/:id/join-requests',auth,asyncRoute(async(req,res)=>{
     return {
       ...r,
       origin:resolveJoinRequestOrigin(r,idCheck.data),
+      proposed_by:resolveJoinRequestProposer(r,idCheck.data),
+      idea:resolveJoinRequestIdea(r,idCheck.data)||'',
       candidateProfile:raw?redactProfileForViewer(raw,req.userId):null,
       teamFit:fit
     };
@@ -3321,9 +3641,17 @@ app.get('/api/projects/:id/join-requests',auth,asyncRoute(async(req,res)=>{
 app.post('/api/projects/:id/nominate',auth,asyncRoute(async(req,res)=>{
   const projectId=z.string().uuid().safeParse(req.params.id);
   if(!projectId.success)return fail(res,400,'Invalid project ID.');
-  const parsed=z.object({candidateId:z.string().uuid()}).safeParse(req.body);
+  const parsed=z.object({
+    candidateId:z.string().uuid(),
+    idea:z.string().trim().max(500).optional()
+  }).safeParse(req.body);
   if(!parsed.success)return fail(res,400,'Choose a valid member to propose.');
   if(parsed.data.candidateId===req.userId)return fail(res,400,'You are already on this team.');
+
+  const customIdea=String(parsed.data.idea||'').trim();
+  if(customIdea.length>0&&customIdea.length<10){
+    return fail(res,400,'Custom invite note must be at least 10 characters (or leave blank to use your project summary).');
+  }
 
   const access=await requireActiveProjectMember(projectId.data,req.userId,{requireActiveProject:true});
   if(access.error)return fail(res,access.error,access.message);
@@ -3344,6 +3672,18 @@ app.post('/api/projects/:id/nominate',auth,asyncRoute(async(req,res)=>{
   }
   if(await currentProject(parsed.data.candidateId)){
     return fail(res,409,'That person is already working on an active project.');
+  }
+
+  const {data:activeTeamInvite}=await supabase
+    .from('invites')
+    .select('id,status')
+    .eq('project_id',projectId.data)
+    .eq('recipient_id',parsed.data.candidateId)
+    .in('status',['pending','chat_only'])
+    .limit(1)
+    .maybeSingle();
+  if(activeTeamInvite){
+    return fail(res,409,`${candidate.username} already has an active team invitation.`);
   }
 
   // Enforce the same prohibited-role protections server-side
@@ -3375,7 +3715,8 @@ app.post('/api/projects/:id/nominate',auth,asyncRoute(async(req,res)=>{
     projectId:projectId.data,
     candidateId:parsed.data.candidateId,
     origin:'proposal',
-    proposedBy:req.userId
+    proposedBy:req.userId,
+    idea:customIdea
   });
 
   // Nominator automatically casts an initial Yes vote
@@ -3401,6 +3742,7 @@ app.post('/api/projects/:id/nominate',auth,asyncRoute(async(req,res)=>{
     request:{
       ...jr,
       origin:'proposal',
+      idea:customIdea||'',
       candidateProfile:safeResult.candidate||safeResult.selected||null,
       teamFit:summarizeTeamFit(candidate,team.teamProfile),
       votes:Object.entries(result.votes||{}).map(([voter_id,approve])=>({voter_id,approve}))

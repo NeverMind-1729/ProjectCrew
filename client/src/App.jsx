@@ -1,5 +1,5 @@
 import {useEffect,useId,useMemo,useRef,useState} from 'react';
-import {api,setToken} from './api.js';
+import {api,setToken,configureAuthHandlers} from './api.js';
 import {ROLE_CATEGORIES,ROLE_ENTRIES} from './roles.js';
 import {computeTeamProfile,evaluateTeamMatch,compareTeamSuggestions} from './teamMatching.js';
 import {
@@ -270,6 +270,9 @@ const activeProject=(u,projects)=>projects.find(p=>p.status==='active'&&p.member
 const byRating=(a,b)=>numericRating(b)-numericRating(a)||(b.completedProjects||0)-(a.completedProjects||0);
 const persist=(key,value)=>localStorage.setItem(key,JSON.stringify(value));
 const load=(key,fallback)=>{try{return JSON.parse(localStorage.getItem(key))??fallback}catch{return fallback}};
+const UI_STATE_KEY='pc-ui-state';
+const loadUiState=()=>{try{return JSON.parse(sessionStorage.getItem(UI_STATE_KEY)||'{}')||{}}catch{return {}}};
+const saveUiState=patch=>{try{const curr=loadUiState();sessionStorage.setItem(UI_STATE_KEY,JSON.stringify({...curr,...patch}));}catch{}};
 const demoUser=()=>({id:'demo-user',username:'JordanD',about:'',avatar_url:null,avatar_visibility:'public',allowedViewerIds:[],allowedViewers:[],rating:0,completedProjects:0,ratedProjectsCount:0,isNewcomer:true,ratingVisible:false,skills:[],requirements:[],optionalRequirements:[],prohibitedRoles:[],profileComplete:false});
 
 function BrandMark({className='mark'}){
@@ -1469,7 +1472,11 @@ function Modal({children,onClose}){
 }
 
 export default function App(){
- const [user,setUser]=useState(()=>normalizePerson(load('pc-user',null)));
+ const initialDemoUserRef=useRef(load('pc-user',null));
+ const initialHashViewRef=useRef(parseHashView());
+ const initialUiRef=useRef(loadUiState());
+ const [sessionRestoring,setSessionRestoring]=useState(()=>!initialDemoUserRef.current);
+ const [user,setUser]=useState(()=>normalizePerson(initialDemoUserRef.current));
  const [people,setPeople]=useState(()=>{
   const stored=load('pc-people',null);
   return Array.isArray(stored)&&stored.length?stored.map(normalizePerson):SEED;
@@ -1478,9 +1485,15 @@ export default function App(){
  const [inbox,setInbox]=useState(()=>load('pc-inbox',seedInvites));
  const [threads,setThreads]=useState(()=>load('pc-threads',[]));
  const [token,setAuthToken]=useState(null);
- const [refreshToken,setRefreshToken]=useState(null);
  const [expiresAt,setExpiresAt]=useState(null);
- const [view,setView]=useState(()=>{const p=load('pc-user',null);return p?(p.profileComplete?'suggestions':'profileSetup'):'auth'});
+ const [view,setView]=useState(()=>{
+  const p=initialDemoUserRef.current;
+  if(!p)return 'auth';
+  if(!p.profileComplete)return 'profileSetup';
+  const h=initialHashViewRef.current;
+  if(h&&WORKSPACE_VIEWS.has(h)&&h!=='auth')return h;
+  return 'suggestions';
+ });
  const [authMode,setAuthMode]=useState('signup');
  const [username,setUsername]=useState('');
  const [email,setEmail]=useState('');
@@ -1493,14 +1506,14 @@ export default function App(){
  const [searchProhibited,setSearchProhibited]=useState([]);
  const [searchQuery,setSearchQuery]=useState('');
  const [searchMinRating,setSearchMinRating]=useState(0);
- const [searchSort,setSearchSort]=useState('match');
+ const [searchSort,setSearchSort]=useState(()=>['match','rating','projects','name'].includes(initialUiRef.current.searchSort)?initialUiRef.current.searchSort:'match');
  const [searchMatchAll,setSearchMatchAll]=useState(false);
  const [filtersOpen,setFiltersOpen]=useState(true);
  const [serverAvailable,setServerAvailable]=useState(null);
  const [searchLoading,setSearchLoading]=useState(false);
  const [searchError,setSearchError]=useState('');
- const [inviteTab,setInviteTab]=useState('received');
- const [inviteFilter,setInviteFilter]=useState('all');
+ const [inviteTab,setInviteTab]=useState(()=>initialUiRef.current.inviteTab==='sent'?'sent':'received');
+ const [inviteFilter,setInviteFilter]=useState(()=>['all','pending','accepted','chat_only','passed'].includes(initialUiRef.current.inviteFilter)?initialUiRef.current.inviteFilter:'all');
  const [invitesLoading,setInvitesLoading]=useState(false);
  const [inviteBusy,setInviteBusy]=useState(false);
  const [respondingId,setRespondingId]=useState(null);
@@ -1509,7 +1522,7 @@ export default function App(){
  const [selected,setSelected]=useState(null);
  const [idea,setIdea]=useState('');
  const [notice,setNotice]=useState('');
- const [selectedThread,setSelectedThread]=useState(null);
+ const [selectedThread,setSelectedThread]=useState(()=>typeof initialUiRef.current.selectedThread==='string'?initialUiRef.current.selectedThread:null);
  const [message,setMessage]=useState('');
  const [ratingDraft,setRatingDraft]=useState({});
  const [ratingProject,setRatingProject]=useState(null);
@@ -1519,11 +1532,12 @@ export default function App(){
  const [serverTeamSuggestions,setServerTeamSuggestions]=useState(null);
  const [teamsLoading,setTeamsLoading]=useState(false);
  const [teamsError,setTeamsError]=useState('');
- const [teamFilterMode,setTeamFilterMode]=useState('all');
+ const [teamFilterMode,setTeamFilterMode]=useState(()=>['all','required','optional'].includes(initialUiRef.current.teamFilterMode)?initialUiRef.current.teamFilterMode:'all');
  const [selectedTeam,setSelectedTeam]=useState(null);
  const [joinBusyId,setJoinBusyId]=useState(null);
  const [demoJoinRequests,setDemoJoinRequests]=useState(()=>load('pc-demo-team-reqs',[]));
  const [nominateQuery,setNominateQuery]=useState('');
+ const [nominateIdea,setNominateIdea]=useState('');
  const [nominateHideConflicts,setNominateHideConflicts]=useState(true);
  const [nominateBusyId,setNominateBusyId]=useState(null);
  const [voteBusyId,setVoteBusyId]=useState(null);
@@ -1998,19 +2012,19 @@ export default function App(){
   return out;
  };
 
- const applySession=(result,messageText)=>{
+ const applySession=(result,messageText,{targetView=null}={})=>{
   const normalized=normalizePerson(result.profile);
+  const ui=loadUiState();
   localStorage.removeItem('pc-user');
   clearE2EEState();
   setAuthToken(result.token);
   setToken(result.token);
-  setRefreshToken(result.refreshToken||null);
   setExpiresAt(result.expiresAt||null);
   setUser(normalized);
   setInbox([]);
   setProjects([]);
   setThreads([]);
-  setSelectedThread(null);
+  setSelectedThread(typeof ui.selectedThread==='string'?ui.selectedThread:null);
   setProjectMessagesById({});
   setInviteMessagesById({});
   setChatError('');
@@ -2046,12 +2060,97 @@ export default function App(){
   });
   setPassword('');
   setAuthFeedback(null);
-  const nextView=normalized.profileComplete?'suggestions':'profileSetup';
+  let nextView='profileSetup';
+  if(normalized.profileComplete){
+   nextView=(targetView&&WORKSPACE_VIEWS.has(targetView)&&targetView!=='profileSetup')?targetView:'suggestions';
+  }
   setView(nextView);
   syncLocationHash(nextView,{replace:true});
   if(typeof window!=='undefined')window.scrollTo({top:0,behavior:'auto'});
   if(messageText)notify(messageText);
+  return nextView;
  };
+
+ const hydrateE2EEStateAfterReload=async(activeToken,activeUserId=null)=>{
+  if(!activeToken)return;
+  try{
+   const existing=await api('/me/chat-key',{token:activeToken});
+   if(existing?.publicKey&&existing?.wrappedPrivateKey){
+    e2eeKeysRef.current={
+     userId:existing.userId||activeUserId||null,
+     publicKey:existing.publicKey,
+     privateKey:null,
+     fingerprint:existing.fingerprint||await computeKeyFingerprint(existing.publicKey).catch(()=>''),
+     wrappedPrivateKey:existing.wrappedPrivateKey
+    };
+    setE2eeFingerprint(e2eeKeysRef.current.fingerprint||'');
+    setE2eeStatus('needs_unlock');
+   }
+  }catch{}
+ };
+
+ useEffect(()=>{
+  configureAuthHandlers({
+   onRefresh:data=>{
+    if(data?.token){
+     setAuthToken(data.token);
+     setToken(data.token);
+     setExpiresAt(data.expiresAt||null);
+    }
+   },
+   onExpired:()=>{
+    clearE2EEState();
+    setAuthToken(null);
+    setToken(null);
+    setExpiresAt(null);
+    setUser(null);
+    setView('auth');
+    syncLocationHash('auth',{replace:true});
+    notify('Your session expired. Please sign in again.');
+   }
+  });
+  return ()=>configureAuthHandlers({});
+ },[]);
+
+ useEffect(()=>{
+  let cancelled=false;
+  const demoStored=initialDemoUserRef.current;
+  if(demoStored){
+   setSessionRestoring(false);
+   return;
+  }
+  const desiredHash=initialHashViewRef.current;
+  (async()=>{
+   try{
+    const session=await api('/auth/session',{skipAuthRetry:true});
+    if(cancelled)return;
+    if(session?.authenticated&&session?.token&&session?.profile){
+     const chosenView=applySession(session,null,{targetView:desiredHash});
+     hydrateE2EEStateAfterReload(session.token,session.profile.id);
+     const [,activeProj]=await Promise.all([
+      loadProjectHistory(session.token,true),
+      loadCurrentProject(session.token,{activeUser:session.profile})
+     ]);
+     if(!cancelled&&chosenView==='project'&&!activeProj){
+      const fallback=desiredHash==='project'?'projects':'suggestions';
+      setView(fallback);
+      syncLocationHash(fallback,{replace:true});
+     }
+    }else{
+     setView('auth');
+     syncLocationHash('auth',{replace:true});
+    }
+   }catch{
+    if(!cancelled){
+     setView('auth');
+     syncLocationHash('auth',{replace:true});
+    }
+   }finally{
+    if(!cancelled)setSessionRestoring(false);
+   }
+  })();
+  return()=>{cancelled=true;};
+ },[]);
 
  useEffect(()=>{if(user&&!token)persist('pc-user',user);else localStorage.removeItem('pc-user')},[user,token]);
  useEffect(()=>{if(!token)persist('pc-people',people)},[people,token]);
@@ -2059,21 +2158,23 @@ export default function App(){
  useEffect(()=>{if(!token)persist('pc-inbox',inbox)},[inbox,token]);
  useEffect(()=>{if(!token)persist('pc-threads',threads)},[threads,token]);
  useEffect(()=>{if(!token)persist('pc-demo-blocks',blockedUsers)},[blockedUsers,token]);
+ useEffect(()=>{saveUiState({selectedThread,inviteTab,inviteFilter,searchSort,teamFilterMode});},[selectedThread,inviteTab,inviteFilter,searchSort,teamFilterMode]);
 
  useEffect(()=>{
-  if(!token||!refreshToken||!expiresAt)return;
+  if(!token||!expiresAt)return;
   const msUntilRefresh=Math.max(15000,(expiresAt*1000)-Date.now()-60000);
   const timer=setTimeout(async()=>{
    try{
-    const refreshed=await api('/auth/refresh',{method:'POST',body:{refreshToken}});
-    setAuthToken(refreshed.token);
-    setToken(refreshed.token);
-    setRefreshToken(refreshed.refreshToken||refreshToken);
-    setExpiresAt(refreshed.expiresAt||null);
+    const refreshed=await api('/auth/refresh',{method:'POST',body:{},skipAuthRetry:true});
+    if(refreshed?.token){
+     setAuthToken(refreshed.token);
+     setToken(refreshed.token);
+     setExpiresAt(refreshed.expiresAt||null);
+    }
    }catch{}
   },msUntilRefresh);
   return()=>clearTimeout(timer);
- },[token,refreshToken,expiresAt]);
+ },[token,expiresAt]);
 
  const normalizeTeamMembers=rawMembers=>(rawMembers||[]).map(m=>{
   const tenure={
@@ -2136,9 +2237,10 @@ export default function App(){
        ...item,
        joinRequests:old.joinRequests||[],
        votes:old.votes||{},
-       closeVote:old.closeVote||item.closeVote,
-       kickProposals:old.kickProposals||item.kickProposals||[],
-       kickThreshold:old.kickThreshold||item.kickThreshold
+       teamInvites:old.teamInvites||[],
+       closeVote:item.closeVote||old.closeVote,
+       kickProposals:item.kickProposals||old.kickProposals||[],
+       kickThreshold:item.kickThreshold||old.kickThreshold
       };
      }
      return item;
@@ -2210,7 +2312,7 @@ export default function App(){
   loadPastTeammates(activeToken,true);
  };
 
- const loadCurrentProject=async(activeToken=token,{manual=false}={})=>{
+ const loadCurrentProject=async(activeToken=token,{manual=false,activeUser=user}={})=>{
   if(!activeToken)return null;
   if(manual){
    setProjectRefreshing(true);
@@ -2239,8 +2341,8 @@ export default function App(){
    const ratableMembers=normalizeTeamMembers(raw.ratableMembers||[]);
    const nonOverlappingMembers=normalizeTeamMembers(raw.nonOverlappingMembers||[]);
    const teamProfile=raw.teamProfile||computeTeamProfile(members);
-   let joinRequests=[];
-   let votes={};
+   let joinRequests=null;
+   let votes=null;
    try{
     const rows=await api('/projects/'+raw.id+'/join-requests',{token:activeToken});
     joinRequests=(rows||[]).map(r=>{
@@ -2254,44 +2356,58 @@ export default function App(){
          skills:[],
          requirements:[]
         });
-     return {id:r.id,origin:r.origin||'applicant',person:cand,teamFit:r.teamFit||null};
+     return {id:r.id,origin:r.origin||'applicant',idea:r.idea||'',person:cand,teamFit:r.teamFit||null};
     });
     votes=Object.fromEntries((rows||[]).map(r=>[r.id,Object.fromEntries((r.votes||[]).map(v=>[v.voter_id,v.approve]))]));
-   }catch{}
+   }catch(jrErr){
+    if(jrErr?.status===403||jrErr?.status===404){
+     joinRequests=[];
+     votes={};
+    }
+   }
    if(startEpoch!==projectSyncEpochRef.current||seq!==currentProjSeqRef.current){
     return null;
    }
-   const active={
-    ...raw,
-    name:raw.name,
-    idea:raw.idea,
-    status:raw.status,
-    members,
-    allMembers,
-    teamProfile,
-    ratableMembers,
-    nonOverlappingMembers,
-    myRatings:raw.myRatings||{},
-    myMembership:raw.myMembership||null,
-    leftMemberIds:allMembers.filter(m=>Boolean(m.leftAt)).map(m=>m.id),
-    pendingRatingCount:ratableMembers.filter(t=>!(raw.myRatings||{})[t.id]).length,
-    closeVote:raw.closeVote||evaluateCloseVotes({},members.map(m=>m.id)),
-    kickProposals:Array.isArray(raw.kickProposals)?raw.kickProposals:[],
-    kickThreshold:raw.kickThreshold||kickVoteThreshold(members.length),
-    joinRequests,
-    votes
-   };
-   setProjects(prev=>[active,...prev.filter(x=>x.id!==active.id)]);
+   const mappedTeamInvites=Array.isArray(raw.teamInvites)
+    ? raw.teamInvites.map(inv=>mapServerInvite(inv,activeUser))
+    : null;
+   let resolvedActive=null;
+   setProjects(prev=>{
+    const prevProj=prev.find(x=>x.id===raw.id);
+    const active={
+     ...raw,
+     name:raw.name,
+     idea:raw.idea,
+     status:raw.status,
+     members,
+     allMembers,
+     teamProfile,
+     ratableMembers,
+     nonOverlappingMembers,
+     myRatings:raw.myRatings||{},
+     myMembership:raw.myMembership||null,
+     leftMemberIds:allMembers.filter(m=>Boolean(m.leftAt)).map(m=>m.id),
+     pendingRatingCount:ratableMembers.filter(t=>!(raw.myRatings||{})[t.id]).length,
+     closeVote:raw.closeVote||evaluateCloseVotes({},members.map(m=>m.id)),
+     kickProposals:Array.isArray(raw.kickProposals)?raw.kickProposals:[],
+     kickThreshold:raw.kickThreshold||kickVoteThreshold(members.length),
+     joinRequests:joinRequests!==null?joinRequests:(prevProj?.joinRequests||[]),
+     votes:votes!==null?votes:(prevProj?.votes||{}),
+     teamInvites:mappedTeamInvites!==null?mappedTeamInvites:(prevProj?.teamInvites||[])
+    };
+    resolvedActive=active;
+    return [active,...prev.filter(x=>x.id!==active.id)];
+   });
    setThreads(prev=>{
-    const chatId='chat-'+active.id;
-    const existing=prev.find(t=>t.id===chatId||t.projectId===active.id);
+    const chatId='chat-'+raw.id;
+    const existing=prev.find(t=>t.id===chatId||t.projectId===raw.id);
     if(existing){
-     return prev.map(t=>(t.id===existing.id?{...t,id:chatId,projectId:active.id,projectStatus:active.status,name:active.name,idea:active.idea,members}:t));
+     return prev.map(t=>(t.id===existing.id?{...t,id:chatId,projectId:raw.id,projectStatus:raw.status,name:raw.name,idea:raw.idea,members}:t));
     }
-    return [{id:chatId,projectId:active.id,projectStatus:active.status,kind:'project',name:active.name,members,idea:active.idea,messages:[]},...prev];
+    return [{id:chatId,projectId:raw.id,projectStatus:raw.status,kind:'project',name:raw.name,members,idea:raw.idea,messages:[]},...prev];
    });
    if(manual)notify('Project workspace refreshed.');
-   return active;
+   return resolvedActive||raw;
   }catch{
    return null;
   }finally{
@@ -2646,7 +2762,6 @@ export default function App(){
  const startDemo=async()=>{
   setAuthToken(null);
   setToken(null);
-  setRefreshToken(null);
   setExpiresAt(null);
   clearE2EEState();
   const storedPeople=load('pc-people',null);
@@ -2718,12 +2833,12 @@ export default function App(){
  };
 
  const signOut=async()=>{
-  if(token){try{await api('/auth/logout',{method:'POST',token});}catch{}}
+  try{await api('/auth/logout',{method:'POST',token:token||undefined,skipAuthRetry:true});}catch{}
+  try{sessionStorage.removeItem(UI_STATE_KEY);}catch{}
   clearE2EEState();
   setUser(null);
   setToken(null);
   setAuthToken(null);
-  setRefreshToken(null);
   setExpiresAt(null);
   setServerSuggestions(null);
   setServerTeamSuggestions(null);
@@ -2778,6 +2893,11 @@ export default function App(){
     teamProfile:computeTeamProfile(nextMembers)
    };
   }));
+  setInbox(prev=>prev.map(inv=>({
+   ...inv,
+   senderProfile:inv.senderId===updated.id?{...(inv.senderProfile||updated),avatar_url:updated.avatar_url}:inv.senderProfile,
+   recipientProfile:inv.recipientId===updated.id?{...(inv.recipientProfile||updated),avatar_url:updated.avatar_url}:inv.recipientProfile
+  })));
   setThreads(prev=>prev.map(t=>({
    ...t,
    members:(t.members||[]).map(m=>m.id===updated.id?{...m,avatar_url:updated.avatar_url}:m)
@@ -2789,8 +2909,11 @@ export default function App(){
    }
    return next;
   });
-  if(token&&project?.id){
-   loadCurrentProject(token);
+  if(token){
+   if(project?.id)loadCurrentProject(token);
+   loadInvites(token,updated,true);
+   loadPastTeammates(token,true);
+   loadDirectChats(token);
   }
  };
 
@@ -2819,9 +2942,13 @@ export default function App(){
    const nextMembers=p.members.map(m=>m.id===updated.id?updated:m);
    return {...p,members:nextMembers,teamProfile:computeTeamProfile(nextMembers)};
   }));
+  setServerSuggestions(null);
+  setServerSearchResult(null);
   if(token){
    loadCurrentProject(token);
    loadTeamSuggestions(token,true);
+   loadAvailablePeople(token,true);
+   api('/people/suggestions',{token}).then(rows=>setServerSuggestions((rows||[]).map(normalizePerson))).catch(()=>{});
   }
   navigateTo('suggestions');
   notify(isNewcomerProfile(updated)
@@ -2829,13 +2956,18 @@ export default function App(){
    : 'Profile saved.');
  };
 
+ const loadSuggestions=(activeToken=token)=>{
+  if(!activeToken||!user?.profileComplete||project)return;
+  api('/people/suggestions',{token:activeToken})
+   .then(rows=>setServerSuggestions((rows||[]).map(normalizePerson)))
+   .catch(()=>setServerSuggestions(null));
+ };
+
  useEffect(()=>{
-  if(view==='suggestions'&&token&&!project){
-   api('/people/suggestions',{token})
-    .then(rows=>setServerSuggestions((rows||[]).map(normalizePerson)))
-    .catch(()=>setServerSuggestions(null));
+  if(view==='suggestions'&&token&&!project&&user?.profileComplete){
+   loadSuggestions(token);
   }
- },[view,token,project]);
+ },[view,token,project?.id,user?.profileComplete,blockedIds.length]);
 
  useEffect(()=>{
   if(token&&(modal==='composeInvite'||modal==='nominate')){
@@ -2850,13 +2982,13 @@ export default function App(){
    loadFilteredSearch(token);
   },delay);
   return ()=>clearTimeout(timer);
- },[token,view,searchQuery,searchMinRating,searchNeeds,searchOptional,searchProhibited,searchMatchAll,searchSort]);
+ },[token,view,searchQuery,searchMinRating,searchNeeds,searchOptional,searchProhibited,searchMatchAll,searchSort,blockedIds.length,project?.id]);
 
  useEffect(()=>{
   if(token&&view==='invites'&&user){
    loadInvites(token,user);
   }
- },[token,view]);
+ },[token,view,user?.id]);
 
  useEffect(()=>{
   if(token&&view==='teams'&&user?.profileComplete){
@@ -2868,10 +3000,58 @@ export default function App(){
   if(token&&view==='project'){
    loadCurrentProject(token);
   }
- },[token,view]);
+ },[token,view,project?.id]);
+
+ // Poll active non-project views (Invitations, Team suggestions, Suggestions) while visible so updates from other users appear automatically
+ useEffect(()=>{
+  if(!token||!user?.profileComplete)return;
+  if(view!=='invites'&&view!=='teams'&&view!=='suggestions')return;
+  const intervalMs=view==='invites'?5000:6000;
+  const timer=setInterval(()=>{
+   if(typeof document!=='undefined'&&document.visibilityState==='hidden')return;
+   if(view==='invites'){
+    loadInvites(token,user,true);
+    if(!project?.id)loadCurrentProject(token);
+   }else if(view==='teams'&&!project?.id){
+    loadTeamSuggestions(token,true);
+    loadCurrentProject(token);
+   }else if(view==='suggestions'&&!project?.id){
+    loadSuggestions(token);
+   }
+  },intervalMs);
+  return()=>clearInterval(timer);
+ },[token,user?.id,user?.profileComplete,view,project?.id]);
+
+ // Refresh active view & profile badges whenever tab regains focus or becomes visible
+ useEffect(()=>{
+  if(!token||!user)return;
+  let lastSync=0;
+  const refreshOnFocus=()=>{
+   if(typeof document!=='undefined'&&document.visibilityState==='hidden')return;
+   const now=Date.now();
+   if(now-lastSync<1500)return;
+   lastSync=now;
+   api('/me',{token}).then(me=>{if(me)setUser(normalizePerson(me));}).catch(()=>{});
+   loadInvites(token,user,true);
+   loadCurrentProject(token);
+   const v=viewRef.current;
+   if(v==='teams')loadTeamSuggestions(token,true);
+   else if(v==='suggestions')loadSuggestions(token);
+   else if(v==='search')loadFilteredSearch(token,true);
+   else if(v==='projects'){loadProjectHistory(token,true);loadPastTeammates(token,true);}
+   else if(v==='messages'){loadDirectChats(token);}
+  };
+  window.addEventListener('focus',refreshOnFocus);
+  document.addEventListener('visibilitychange',refreshOnFocus);
+  return()=>{
+   window.removeEventListener('focus',refreshOnFocus);
+   document.removeEventListener('visibilitychange',refreshOnFocus);
+  };
+ },[token,user?.id]);
 
  // Keep browser Back / Forward synced with workspace views cleanly
  useEffect(()=>{
+  if(sessionRestoring)return;
   syncLocationHash(view,{replace:true});
   const onHashChange=()=>{
    const target=parseHashView();
@@ -2886,7 +3066,7 @@ export default function App(){
   };
   window.addEventListener('hashchange',onHashChange);
   return()=>window.removeEventListener('hashchange',onHashChange);
- },[user?.id,user?.profileComplete,projects]);
+ },[sessionRestoring,user?.id,user?.profileComplete,projects]);
 
  // Automatically sync "Chat first" invite threads for both sender and recipient
  useEffect(()=>{
@@ -3341,6 +3521,7 @@ export default function App(){
    if(choice==='pass'){
     setThreads(prev=>prev.filter(t=>t.inviteId!==inv.id&&t.id!=='invite-'+inv.id));
     if(selectedThread==='invite-'+inv.id)setSelectedThread(null);
+    if(token)loadInvites(token,user,true);
     notify('Invitation passed.');
     return;
    }
@@ -3364,14 +3545,51 @@ export default function App(){
     });
     setSelectedThread(threadId);
     navigateTo('messages');
-    if(token)loadInviteMessages(inv.id,token,false);
+    if(token){
+     loadInviteMessages(inv.id,token,false);
+     loadInvites(token,user,true);
+    }
     notify('End-to-end encrypted chat opened; no project has started.');
     return;
    }
    setThreads(prev=>prev.filter(t=>t.inviteId!==inv.id&&t.id!=='invite-'+inv.id));
    if(inv.projectId){
+    const demoTargetTeam=!token&&inv.approvedProposal?(projects.find(x=>x.id===inv.projectId)||null):null;
+    const joinedDirect=Boolean(serverResult?.joinedDirectly)||(Boolean(demoTargetTeam)&&Boolean(inv.approvedProposal));
+    if(joinedDirect){
+     const rawTeam=serverResult?.project||demoTargetTeam;
+     const members=rawTeam?.members?.length
+      ? normalizeTeamMembers(rawTeam.members.some(m=>m.id===user.id)?rawTeam.members:[...rawTeam.members,user])
+      : [user,partner].map(normalizePerson);
+     const p={
+      ...(rawTeam||{}),
+      id:rawTeam?.id||inv.projectId,
+      name:rawTeam?.name||inv.idea.slice(0,48),
+      idea:rawTeam?.idea||inv.idea,
+      status:'active',
+      members,
+      teamProfile:rawTeam?.teamProfile||computeTeamProfile(members),
+      createdAt:rawTeam?.createdAt||Date.now()
+     };
+     activeProjectSnapshotRef.current={id:p.id,name:p.name};
+     setProjects(prev=>[p,...prev.filter(x=>x.id!==p.id)]);
+     ensureProjectThread(p);
+     setView('project');
+     syncLocationHash('project',{replace:false});
+     if(token){
+      loadCurrentProject(token);
+      loadInvites(token,user,true);
+      loadTeamSuggestions(token,true);
+     }
+     notify(`Joined "${p.name}"! Your team workspace is ready.`);
+     return;
+    }
     const join={id:serverResult?.project?.joinRequest?.id||crypto.randomUUID(),person:user};
     setProjects(prev=>prev.map(p=>p.id===inv.projectId?{...p,joinRequests:[...(p.joinRequests||[]),join]}:p));
+    if(token){
+     loadInvites(token,user,true);
+     loadTeamSuggestions(token,true);
+    }
     notify('You asked to join. Current members will vote.');
     return;
    }
@@ -3389,9 +3607,16 @@ export default function App(){
     teamProfile:serverTeam?.teamProfile||computeTeamProfile(members),
     createdAt:Date.now()
    };
+   activeProjectSnapshotRef.current={id:p.id,name:p.name};
    setProjects(prev=>[p,...prev.filter(x=>x.id!==p.id)]);
    ensureProjectThread(p);
-   navigateTo('project');
+   setView('project');
+   syncLocationHash('project',{replace:false});
+   if(token){
+    loadCurrentProject(token);
+    loadInvites(token,user,true);
+    loadTeamSuggestions(token,true);
+   }
    notify('Team formed! Combined offered, required, optional, and prohibited roles are ready.');
   }catch(err){
    notify(err.message||'Could not update invitation.');
@@ -3433,7 +3658,17 @@ export default function App(){
    active=(await loadCurrentProject(token))||active;
   }
   if(active){ensureProjectThread(active);navigateTo('project');return;}
-  if(inv.projectId)return notify('Your teammate request is waiting for a group vote.');
+  if(inv.projectId){
+   if(token){
+    const hist=await loadProjectHistory(token,true);
+    const matching=hist.find(p=>p.id===inv.projectId);
+    if(matching){
+     navigateTo('projects');
+     return notify('That team project has already ended or you left it.');
+    }
+   }
+   return notify(inv.approvedProposal?'The invited member has not joined yet or the team closed.':'Your teammate request is waiting for a group vote.');
+  }
   const recipient=inv.recipientProfile||personById(inv.recipientId);
   if(!recipient)return notify('This project is no longer active.');
   const members=[user,recipient].map(normalizePerson);
@@ -4369,33 +4604,52 @@ export default function App(){
  const openNominateModal=()=>{
   if(!project)return notify('Form an active team first.');
   setNominateQuery('');
+  setNominateIdea('');
   setNominateHideConflicts(true);
   setModal('nominate');
   if(token)loadAvailablePeople(token,false,{includeTeamFit:true});
  };
 
- const nominatePerson=async candidate=>{
+ const nominatePerson=async(candidate,customIdeaText=nominateIdea)=>{
   if(!project||!candidate?.id)return;
+  const cleanCustom=String(customIdeaText||'').trim();
+  if(cleanCustom.length>0&&cleanCustom.length<10){
+   return notify('Write at least 10 characters for your invite note (or leave it blank to use your project summary).');
+  }
   if(project.members.some(m=>m.id===candidate.id)){
    return notify(`${candidate.username} is already on your team.`);
   }
   if((project.joinRequests||[]).some(j=>j.person?.id===candidate.id)){
    return notify(`${candidate.username} is already in the team vote queue.`);
   }
+  if((project.teamInvites||[]).some(inv=>inv.recipientId===candidate.id&&(inv.status==='pending'||inv.status==='chat_only'))){
+   return notify(`${candidate.username} already has an active team invitation.`);
+  }
   setNominateBusyId(candidate.id);
   projectSyncEpochRef.current+=1;
   try{
    if(token){
-    const res=await api('/projects/'+project.id+'/nominate',{method:'POST',token,body:{candidateId:candidate.id}});
+    const res=await api('/projects/'+project.id+'/nominate',{
+     method:'POST',
+     token,
+     body:{candidateId:candidate.id,...(cleanCustom.length>=10?{idea:cleanCustom}:{})}
+    });
     projectSyncEpochRef.current+=1;
     if(res?.outcome==='invited'){
      if(res.invite){
       const mappedInv=mapServerInvite(res.invite,user);
       setInbox(prev=>[mappedInv,...prev.filter(x=>x.id!==mappedInv.id)]);
+      setProjects(prev=>prev.map(p=>p.id!==project.id?p:{
+       ...p,
+       teamInvites:[mappedInv,...(p.teamInvites||[]).filter(x=>x.id!==mappedInv.id)]
+      }));
      }
+     setNominateIdea('');
+     setModal('');
+     loadCurrentProject(token);
+     loadInvites(token,user,true);
      loadProjectMessages(project.id,token,true);
      loadAvailablePeople(token,true,{includeTeamFit:true});
-     setModal('');
      notify(`Majority approved! Team invitation sent to ${candidate.username}.`);
      return;
     }
@@ -4408,20 +4662,23 @@ export default function App(){
       members:nextMembers,
       teamProfile:res.team?.teamProfile||computeTeamProfile(nextMembers)
      }));
+     setNominateIdea('');
+     setModal('');
+     loadCurrentProject(token);
      loadProjectMessages(project.id,token,true);
      loadAvailablePeople(token,true,{includeTeamFit:true});
-     setModal('');
      notify(`${candidate.username} joined the team and combined team roles updated.`);
      return;
     }
     const jr=res?.request;
-    const reqEntry={id:jr?.id||crypto.randomUUID(),origin:'proposal',person:normalizePerson(res?.candidate||candidate)};
+    const reqEntry={id:jr?.id||crypto.randomUUID(),origin:'proposal',idea:jr?.idea||cleanCustom,person:normalizePerson(res?.candidate||candidate)};
     const initialVotes=res?.votes||{[user.id]:true};
     setProjects(prev=>prev.map(p=>p.id!==project.id?p:{
      ...p,
      joinRequests:[...(p.joinRequests||[]).filter(x=>x.id!==reqEntry.id&&x.person?.id!==candidate.id),reqEntry],
      votes:{...(p.votes||{}),[reqEntry.id]:initialVotes}
     }));
+    setNominateIdea('');
     loadProjectMessages(project.id,token,true);
     const needed=res?.tally?.needed||(Math.floor(project.members.length/2)+1);
     notify(`Proposed ${candidate.username} for vote (your Yes vote is recorded — needs ${needed} yes to send invite).`);
@@ -4444,7 +4701,7 @@ export default function App(){
      recipientId:candidate.id,
      recipient:candidate.username,
      recipientProfile:normalizePerson(candidate),
-     idea:`Team proposal approved (1/${total} yes) to invite you to "${project.name}": ${project.idea}`.slice(0,500),
+     idea:(cleanCustom.length>=10?cleanCustom:`Team proposal approved (1/${total} yes) to invite you to "${project.name}": ${project.idea}`).slice(0,500),
      source:'team',
      projectId:project.id,
      approvedProposal:true,
@@ -4452,18 +4709,24 @@ export default function App(){
      createdAt:new Date().toISOString()
     };
     setInbox(prev=>[demoInvite,...prev]);
+    setProjects(prev=>prev.map(p=>p.id!==project.id?p:{
+     ...p,
+     teamInvites:[demoInvite,...(p.teamInvites||[]).filter(x=>x.id!==demoInvite.id)]
+    }));
     appendDemoProjectSystemMessage(project.id,`Majority approved inviting ${candidate.username} — a team invitation has been sent.`);
+    setNominateIdea('');
     setModal('');
     notify(`Majority approved! Team invitation sent to ${candidate.username}.`);
     return;
    }
    const reqId=crypto.randomUUID();
-   const reqEntry={id:reqId,origin:'proposal',person:normalizePerson(candidate)};
+   const reqEntry={id:reqId,origin:'proposal',idea:cleanCustom,person:normalizePerson(candidate)};
    setProjects(prev=>prev.map(p=>p.id!==project.id?p:{
     ...p,
     joinRequests:[...(p.joinRequests||[]),reqEntry],
     votes:{...(p.votes||{}),[reqId]:{[user.id]:true}}
    }));
+   setNominateIdea('');
    appendDemoProjectSystemMessage(project.id,`${user.username} proposed inviting ${candidate.username} by team vote.`);
    notify(`Proposed ${candidate.username} for team vote (1/${needed} yes to send invite).`);
   }catch(err){
@@ -4524,7 +4787,7 @@ export default function App(){
       recipientId:jr.person.id,
       recipient:jr.person.username,
       recipientProfile:jr.person,
-      idea:`Team proposal approved (${yes}/${total} yes) to invite you to "${p.name}": ${p.idea}`.slice(0,500),
+      idea:(jr.idea&&jr.idea.length>=10?jr.idea:`Team proposal approved (${yes}/${total} yes) to invite you to "${p.name}": ${p.idea}`).slice(0,500),
       source:'team',
       projectId:p.id,
       approvedProposal:true,
@@ -4535,6 +4798,7 @@ export default function App(){
      return {
       ...p,
       joinRequests:p.joinRequests.filter(x=>x.id!==requestId),
+      teamInvites:[createdProposalInvite,...(p.teamInvites||[])],
       votes
      };
     }
@@ -4580,6 +4844,7 @@ export default function App(){
    const result=await api('/projects/'+project.id+'/join-requests/'+requestId+'/vote',{method:'POST',token,body:{approve}});
    projectSyncEpochRef.current+=1;
    if(result?.outcome==='invited'){
+    const mappedInv=result.invite?mapServerInvite(result.invite,user):null;
     setProjects(prev=>prev.map(p=>{
      if(p.id!==project.id)return p;
      const nextVotes={...(p.votes||{})};
@@ -4587,13 +4852,15 @@ export default function App(){
      return {
       ...p,
       joinRequests:(p.joinRequests||[]).filter(x=>x.id!==requestId),
+      teamInvites:mappedInv?[mappedInv,...(p.teamInvites||[]).filter(x=>x.id!==mappedInv.id)]:(p.teamInvites||[]),
       votes:nextVotes
      };
     }));
-    if(result.invite){
-     const mappedInv=mapServerInvite(result.invite,user);
+    if(mappedInv){
      setInbox(prev=>[mappedInv,...prev.filter(x=>x.id!==mappedInv.id)]);
     }
+    loadCurrentProject(token);
+    loadInvites(token,user,true);
     loadProjectMessages(project.id,token,true);
     notify(`Majority approved! Team invitation sent to ${result.candidate?.username||'candidate'}.`);
    }else if(result?.outcome==='approved'){
@@ -4615,8 +4882,10 @@ export default function App(){
       votes:nextVotes
      };
     }));
+    loadCurrentProject(token);
     loadProjectMessages(project.id,token,true);
     loadAvailablePeople(token,true);
+    loadTeamSuggestions(token,true);
     notify(`${winner?.username||'New member'} joined the team by majority vote! Combined team roles updated.`);
    }else if(result?.outcome==='rejected'){
     setProjects(prev=>prev.map(p=>{
@@ -4719,6 +4988,11 @@ export default function App(){
   if(!project)return [];
   const memberIds=new Set((project.members||[]).map(m=>m.id));
   const waitingIds=new Set((project.joinRequests||[]).map(j=>j.person?.id).filter(Boolean));
+  const activeInviteMap=new Map(
+   (project.teamInvites||[])
+    .filter(inv=>inv.status==='pending'||inv.status==='chat_only')
+    .map(inv=>[inv.recipientId,inv.status])
+  );
   const q=nominateQuery.trim().toLowerCase();
   const tp=activeTeamProfile||computeTeamProfile(project.members||[]);
   const rows=activeAvailablePool
@@ -4738,7 +5012,7 @@ export default function App(){
       : match.reason==='user_prohibits_team_offered'
        ? `Prohibits team offered role (${(match.conflicts||[]).join(', ')})`
        : '';
-    return {person:p,match,hasConflict,conflictText,inQueue:waitingIds.has(p.id)};
+    return {person:p,match,hasConflict,conflictText,inQueue:waitingIds.has(p.id),activeInviteStatus:activeInviteMap.get(p.id)||null};
    })
    .filter(row=>!nominateHideConflicts||!row.hasConflict);
   rows.sort((a,b)=>{
@@ -4761,6 +5035,17 @@ export default function App(){
   },0);
  },[projects,token,user]);
 
+ if(sessionRestoring){
+  return (
+   <div className="session-restore-shell">
+    <div className="session-restore-card">
+     <div className="brand"><BrandMark/><span>ProjectCrew</span></div>
+     <p>Restoring your workspace…</p>
+    </div>
+   </div>
+  );
+ }
+
  if(view==='auth'){
   return (
    <div className="auth-shell">
@@ -4782,7 +5067,7 @@ export default function App(){
      </form>
      <div className="divider">or</div>
      <button type="button" className="button light full" onClick={startDemo}>Try the interactive demo</button>
-     <small className="safe-note">Never include your address, phone number, password, or other private details in a public profile. Sessions stay in browser memory.</small>
+     <small className="safe-note">Never include your address, phone number, password, or other private details in a public profile. Sessions stay protected in secure HttpOnly cookies.</small>
     </section>
     {notice&&<div className="toast">{notice}</div>}
    </div>
@@ -5783,17 +6068,13 @@ export default function App(){
          )}
 
          <div className="idea-box"><b>Project idea</b><p>{project.idea}</p></div>
-         <div className="actions">
-          <button type="button" className="button light small" onClick={openNominateModal}>+ Propose person to vote</button>
-          <button type="button" className="button ghost small" onClick={()=>navigateTo('search')}>Browse Search people</button>
-         </div>
         </section>
 
         <section className="panel">
          <div className="sectionhead vote-head">
           <div>
            <h2>Add people by voting</h2>
-           <span className="tiny-muted">Majority rule: needs <b>{neededYes}</b> of <b>{totalMembers}</b> yes</span>
+           <span className="tiny-muted">Majority rule: needs <b>{neededYes}</b> of <b>{totalMembers}</b> yes to send team invite</span>
           </div>
           <div className="actions">
            {token&&(
@@ -5801,7 +6082,7 @@ export default function App(){
              {projectRefreshing?'Refreshing...':'Refresh'}
             </button>
            )}
-           <button type="button" className="button small" onClick={openNominateModal}>+ Propose</button>
+           <button type="button" className="button small" onClick={openNominateModal}>+ Propose to invite</button>
           </div>
          </div>
          {(project.joinRequests||[]).length
@@ -5855,6 +6136,12 @@ export default function App(){
                  <span className={`match-type-badge ${j.origin==='proposal'?'opt':'req'}`}>
                   {j.origin==='proposal'?'Team proposal · sends invite':'Join request · joins on Yes'}
                  </span>
+                </div>
+               )}
+
+               {j.idea&&j.idea.trim().length>=10&&(
+                <div className="tiny-muted" style={{marginTop:4}}>
+                 Invite note: “{j.idea}”
                 </div>
                )}
 
@@ -5924,11 +6211,49 @@ export default function App(){
           : (
            <div className="empty compact-empty">
             <b>No active votes right now.</b>
-            <p className="tiny-muted">Click <b>+ Propose</b> to nominate an available person, or wait for incoming team join requests.</p>
+            <p className="tiny-muted">Click <b>+ Propose to invite</b> to nominate someone and send a team invitation when majority agrees, or vote on incoming join requests.</p>
            </div>
           )}
+
+         {(()=>{
+          const teamInvList=(token?(project.teamInvites||[]):inbox.filter(i=>i.projectId===project.id))
+           .filter(inv=>!blockedIdSet.has(inv.recipientId));
+          if(!teamInvList.length)return null;
+          return (
+           <div className="team-invites-subsection">
+            <div className="team-invites-subhead">
+             <h4>Sent team invitations ({teamInvList.length})</h4>
+             <span className="tiny-muted">Sent once team vote passes</span>
+            </div>
+            {teamInvList.slice(0,6).map(inv=>{
+             const rec=inv.recipientProfile||personById(inv.recipientId)||{id:inv.recipientId,username:inv.recipient||'Candidate',skills:[],requirements:[]};
+             const canChat=inv.status==='chat_only'&&(inv.senderId===user.id||inv.recipientId===user.id);
+             return (
+              <div className="team-invite-mini-row" key={inv.id}>
+               <button type="button" className="team-invite-mini-left" onClick={()=>openProfile(rec)}>
+                <UserAvatar person={rec} className="person-avatar vote-avatar"/>
+                <span className="team-invite-mini-copy">
+                 <b>{rec.username||inv.recipient}</b>
+                 <small>{inv.idea}</small>
+                </span>
+               </button>
+               <div className="team-invite-mini-actions">
+                <span className={`invite-status-badge status-${inv.status}`}>
+                 {INVITE_STATUS_LABELS[inv.status]||inv.status}
+                </span>
+                {canChat&&(
+                 <button type="button" className="button light small" onClick={()=>openInviteChat(inv)}>Chat</button>
+                )}
+               </div>
+              </div>
+             );
+            })}
+           </div>
+          );
+         })()}
+
          {!token&&<button type="button" className="button ghost small" onClick={addDemoJoinRequest}>Add a sample join request</button>}
-         <p className="muted tiny">Once <b>{neededYes}</b> {neededYes===1?'member votes':'members vote'} yes, join requests add the person directly while team proposals send them a team invitation. If everyone votes without a majority, the vote closes.</p>
+         <p className="muted tiny">Once <b>{neededYes}</b> {neededYes===1?'member votes':'members vote'} yes, proposals send a team invitation to that person while direct join requests add them to the team.</p>
         </section>
        </div>
 
@@ -6927,7 +7252,7 @@ export default function App(){
    {modal==='nominate'&&project&&(
     <Modal onClose={()=>setModal('')}>
      <h2>Propose someone to invite by vote</h2>
-     <p>Pick an available member to put up for a majority team vote ({Math.floor(project.members.length/2)+1} of {project.members.length} yes needed). If approved, they will receive a team invitation. Your Yes vote is counted automatically.</p>
+     <p>Pick an available member to put up for a majority team vote ({Math.floor(project.members.length/2)+1} of {project.members.length} yes needed). Once approved, ProjectCrew sends them a team invitation. Your Yes vote is counted automatically.</p>
      <div className="nominate-controls">
       <input
        value={nominateQuery}
@@ -6944,11 +7269,21 @@ export default function App(){
        <span>Hide prohibited-role conflicts</span>
       </label>
      </div>
+     <label className="about-label nominate-idea-field">
+      Invitation note <span>Optional (10+ chars if included; defaults to project summary)</span>
+      <textarea
+       maxLength={500}
+       rows={2}
+       value={nominateIdea}
+       onChange={e=>setNominateIdea(e.target.value)}
+       placeholder="Why your team would like them to join..."
+      />
+     </label>
      <div className="nominate-list">
       {searchLoading&&!nominateCandidates.length?(
        <div className="empty compact-empty">Loading available members...</div>
       ):nominateCandidates.length?(
-       nominateCandidates.map(({person:p,match,hasConflict,conflictText,inQueue})=>(
+       nominateCandidates.map(({person:p,match,hasConflict,conflictText,inQueue,activeInviteStatus})=>(
         <div className={`nominate-row${hasConflict?' conflicted':''}`} key={p.id}>
          <UserAvatar person={p} className="person-avatar vote-avatar"/>
          <div className="nominate-copy">
@@ -6968,14 +7303,16 @@ export default function App(){
          <div className="nominate-action">
           {inQueue?(
            <span className="tag need">In vote</span>
+          ):activeInviteStatus?(
+           <span className="tag">{activeInviteStatus==='chat_only'?'Chat first':'Invited'}</span>
           ):(
            <button
             type="button"
             className="button small"
-            disabled={hasConflict||nominateBusyId===p.id}
-            onClick={()=>nominatePerson(p)}
+            disabled={hasConflict||nominateBusyId===p.id||(nominateIdea.trim().length>0&&nominateIdea.trim().length<10)}
+            onClick={()=>nominatePerson(p,nominateIdea)}
            >
-            {nominateBusyId===p.id?'Adding...':'Propose'}
+            {nominateBusyId===p.id?'Proposing...':'Propose & vote'}
            </button>
           )}
          </div>
