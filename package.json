@@ -13,5 +13,10 @@
     "seed:test": "node server/seed-test-accounts.js",
     "seed:cleanup": "node server/seed-test-accounts.js --cleanup"
   },
-  "devDependencies": { "concurrently": "^9.1.0" }
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  },
+  "dependencies": {
+    "multer": "^2.5.0"
+  }
 }
