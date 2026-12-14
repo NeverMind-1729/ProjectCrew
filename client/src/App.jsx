@@ -1473,6 +1473,7 @@ function Modal({children,onClose}){
 
 export default function App(){
  const initialDemoUserRef=useRef(load('pc-user',null));
+ const [theme,setTheme]=useState(()=>load('pc-theme','light')==='dark'?'dark':'light');
  const initialHashViewRef=useRef(parseHashView());
  const initialUiRef=useRef(loadUiState());
  const [sessionRestoring,setSessionRestoring]=useState(()=>!initialDemoUserRef.current);
@@ -1589,6 +1590,19 @@ export default function App(){
  useEffect(()=>{viewRef.current=view;},[view]);
 
  const notify=text=>{setNotice(text);setTimeout(()=>setNotice(''),3500)};
+
+ useEffect(()=>{
+  document.documentElement.dataset.theme=theme;
+  persist('pc-theme',theme);
+ },[theme]);
+
+ const themeToggle=<button
+  type="button"
+  className="theme-toggle"
+  aria-label={`Switch to ${theme==='dark'?'light':'dark'} mode`}
+  aria-pressed={theme==='dark'}
+  onClick={()=>setTheme(value=>value==='dark'?'light':'dark')}
+ >{theme==='dark'?'☀️ Light mode':'🌙 Dark mode'}</button>;
 
  const syncLocationHash=(targetView,{replace=false}={})=>{
   if(typeof window==='undefined')return;
@@ -5068,6 +5082,7 @@ export default function App(){
   return (
    <div className="auth-shell">
     <section className="auth-card">
+     <div className="auth-theme-toggle">{themeToggle}</div>
      <div className="brand"><BrandMark/><span>ProjectCrew</span></div>
      <div className="eyebrow">Find people who fit your project</div>
      <h1>{authMode==='signup'?'Make things together.':'Welcome back.'}</h1>
@@ -5143,6 +5158,7 @@ export default function App(){
        ? <span className="newcomer-top-pill" title="Your self-assessed ratings are used privately for matching until you receive ratings from 3 projects">Newcomer · {getRatedProjectsCount(user)}/{MIN_RATED_PROJECTS_FOR_PUBLIC_RATING} rated</span>
        : <span>Rating: ★ {shownRating(user)}</span>}
       {project&&<span className="busy-pill">On a project</span>}
+      {themeToggle}
      </div>
     </header>
 

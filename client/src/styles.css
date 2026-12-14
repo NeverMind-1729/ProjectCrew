@@ -416,6 +416,22 @@
 .team-invite-mini-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
 .nominate-idea-field{margin-bottom:10px}
 .nominate-idea-field textarea{min-height:60px}
+ .theme-toggle{border:1px solid var(--line);border-radius:30px;padding:6px 11px;background:var(--card,#fff);color:var(--ink);font-size:12px;font-weight:700;white-space:nowrap}
+.theme-toggle:hover{border-color:var(--green)}
+.auth-theme-toggle{display:flex;justify-content:flex-end;margin-bottom:8px}
+:root[data-theme="dark"]{color-scheme:dark;--ink:#e5eee8;--muted:#a0b0a6;--green:#8bc4a4;--lime:#c9f36a;--paper:#111915;--line:#2d3b33;--white:#1a241e;--soft:#24352a;--card:#1a241e}
+:root[data-theme="dark"] body{background:var(--paper);color:var(--ink)}
+:root[data-theme="dark"] .sidebar,:root[data-theme="dark"] .panel,:root[data-theme="dark"] .person-card,:root[data-theme="dark"] .invite-card,:root[data-theme="dark"] .empty,:root[data-theme="dark"] .auth-card,:root[data-theme="dark"] .modal,:root[data-theme="dark"] .member-row,:root[data-theme="dark"] .bubble,:root[data-theme="dark"] .team-invite-mini-row,:root[data-theme="dark"] .viewer-candidate-row{background:#1a241e;color:var(--ink);border-color:var(--line)}
+:root[data-theme="dark"] .nav button{color:#b3c0b8}
+:root[data-theme="dark"] .nav button.active,:root[data-theme="dark"] .nav button:hover,:root[data-theme="dark"] .active-thread{background:#26382d;color:#c9f36a}
+:root[data-theme="dark"] .top-pills span,:root[data-theme="dark"] .button.ghost,:root[data-theme="dark"] input,:root[data-theme="dark"] select,:root[data-theme="dark"] textarea,:root[data-theme="dark"] .theme-toggle{background:#1a241e;color:var(--ink);border-color:var(--line)}
+:root[data-theme="dark"] .button.light,:root[data-theme="dark"] .tag,:root[data-theme="dark"] .idea-box,:root[data-theme="dark"] .chat-log,:root[data-theme="dark"] .profileFacts>div,:root[data-theme="dark"] .baseline-note,:root[data-theme="dark"] .noticebar,:root[data-theme="dark"] .sort-note{background:#24352a;color:#c4d5ca}
+:root[data-theme="dark"] .person-foot,:root[data-theme="dark"] .member-row,:root[data-theme="dark"] .chat-head,:root[data-theme="dark"] .sidebar-user,:root[data-theme="dark"] .team-invites-subsection{border-color:var(--line)}
+:root[data-theme="dark"] .auth-shell{background:radial-gradient(circle at 10% 10%,#24352a 0,transparent 35%),var(--paper)}
+:root[data-theme="dark"] .role-row,:root[data-theme="dark"] .join-candidate,:root[data-theme="dark"] .thread-list,:root[data-theme="dark"] .chat-panel{background:#1a241e;border-color:var(--line)}
+:root[data-theme="dark"] .thread,:root[data-theme="dark"] .join-person,:root[data-theme="dark"] .logout,:root[data-theme="dark"] .textbtn{color:#a9d3b8}
+:root[data-theme="dark"] .viewer-candidate-row.selected{background:#26382d}
+:root[data-theme="dark"] .safe-note,:root[data-theme="dark"] .eyebrow{color:#a9d3b8}
 @media (max-width:1020px){.looking-for-grid,.team-breakdown,.teams-grid,.project-layout{grid-template-columns:1fr}.invite-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:740px){.visibility-grid{grid-template-columns:1fr}.profile-hero-head{align-items:flex-start}.team-invite-mini-row{flex-direction:column;align-items:flex-start}}
 
