@@ -3985,7 +3985,7 @@ app.get('/api/invites/:id/messages',auth,asyncRoute(async(req,res)=>{
 app.post('/api/invites/:id/messages',auth,rateLimit('invite-chat',45,60*1000),asyncRoute(async(req,res)=>{
   const inviteId=z.string().uuid().safeParse(req.params.id);
   if(!inviteId.success)return fail(res,400,'Invalid invite ID.');
-  const parsed=z.object({body:z.string().trim().min(1,'Write a message first.').max(MAX_E2EE_ENVELOPE_CHARS,'Message envelope too large.')}).safeParse(req.body);
+  const parsed=z.object({body:z.string().trim().min(1,'Write a message first.').max(MAX_E2EE_ENVELOPE_CHARS,'Message envelope too large.')}).strict().safeParse(req.body);
   if(!parsed.success)return fail(res,400,parsed.error.issues[0]?.message||'Write a message first.');
   if(!isValidE2EEEnvelope(parsed.data.body)){
     return fail(res,400,'Messages must be end-to-end encrypted.');
@@ -4066,7 +4066,7 @@ app.get('/api/projects/:id/messages',auth,asyncRoute(async(req,res)=>{
 app.post('/api/projects/:id/messages',auth,rateLimit('project-chat',45,60*1000),asyncRoute(async(req,res)=>{
   const projectId=z.string().uuid().safeParse(req.params.id);
   if(!projectId.success)return fail(res,400,'Invalid project ID.');
-  const parsed=z.object({body:z.string().trim().min(1,'Write a message first.').max(MAX_E2EE_ENVELOPE_CHARS,'Message envelope too large.')}).safeParse(req.body);
+  const parsed=z.object({body:z.string().trim().min(1,'Write a message first.').max(MAX_E2EE_ENVELOPE_CHARS,'Message envelope too large.')}).strict().safeParse(req.body);
   if(!parsed.success)return fail(res,400,parsed.error.issues[0]?.message||'Write a message first.');
   if(!isValidE2EEEnvelope(parsed.data.body)){
     return fail(res,400,'Messages must be end-to-end encrypted.');
@@ -4575,7 +4575,7 @@ app.get('/api/direct-chats/:id/messages',auth,asyncRoute(async(req,res)=>{
 app.post('/api/direct-chats/:id/messages',auth,rateLimit('direct-chat',45,60*1000),asyncRoute(async(req,res)=>{
   const convId=z.string().uuid().safeParse(req.params.id);
   if(!convId.success)return fail(res,400,'Invalid conversation ID.');
-  const parsed=z.object({body:z.string().trim().min(1,'Write a message first.').max(MAX_E2EE_ENVELOPE_CHARS,'Message envelope too large.')}).safeParse(req.body);
+  const parsed=z.object({body:z.string().trim().min(1,'Write a message first.').max(MAX_E2EE_ENVELOPE_CHARS,'Message envelope too large.')}).strict().safeParse(req.body);
   if(!parsed.success)return fail(res,400,parsed.error.issues[0]?.message||'Write a message first.');
   if(!isValidE2EEEnvelope(parsed.data.body)){
     return fail(res,400,'Messages must be end-to-end encrypted.');
@@ -4754,7 +4754,10 @@ app.post('/api/projects/:id/ratings',auth,asyncRoute(async(req,res)=>{
   }
   const {error}=await supabase
     .from('project_ratings')
-    .upsert({project_id:projectId.data,rater_id:req.userId,rated_id:parsed.data.ratedId,score:parsed.data.score},{onConflict:'project_id,rater_id,rated_id'});
+    .insert({project_id:projectId.data,rater_id:req.userId,rated_id:parsed.data.ratedId,score:parsed.data.score});
+  if(String(error?.code||'')==='23505'){
+    return fail(res,409,'You have already rated this teammate for this project.');
+  }
   if(error)throw error;
   await refreshRating(parsed.data.ratedId);
   res.json({ok:true,overlap});
