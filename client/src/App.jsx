@@ -3292,8 +3292,20 @@ export default function App(){
  useEffect(()=>{
   if(!token||!project?.id)return;
   activeProjectSnapshotRef.current={id:project.id,name:project.name};
-  const timer=setInterval(()=>loadCurrentProject(token),2500);
-  return()=>clearInterval(timer);
+  let stopped=false;
+  let timer=null;
+  const refresh=async()=>{
+   if(stopped)return;
+   if(typeof document==='undefined'||document.visibilityState!=='hidden'){
+    await loadCurrentProject(token);
+   }
+   if(!stopped)timer=setTimeout(refresh,2500);
+  };
+  timer=setTimeout(refresh,2500);
+  return()=>{
+   stopped=true;
+   if(timer)clearTimeout(timer);
+  };
  },[token,project?.id]);
 
  const demoTeamResult=useMemo(()=>{
@@ -4406,6 +4418,8 @@ export default function App(){
     await loadCurrentProject(token);
     loadProjectMessages(project.id,token,true);
     loadAvailablePeople(token,true);
+   }else if(res?.outcome==='closed'){
+    await loadCurrentProject(token);
    }else if(res?.outcome==='rejected'){
     setProjects(prev=>prev.map(p=>p.id===project.id?{...p,kickProposals:(p.kickProposals||[]).filter(k=>k.id!==proposalId)}:p));
     loadProjectMessages(project.id,token,true);
@@ -4843,6 +4857,10 @@ export default function App(){
   try{
    const result=await api('/projects/'+project.id+'/join-requests/'+requestId+'/vote',{method:'POST',token,body:{approve}});
    projectSyncEpochRef.current+=1;
+   if(result?.outcome==='closed'){
+    await loadCurrentProject(token);
+    return;
+   }
    if(result?.outcome==='invited'){
     const mappedInv=result.invite?mapServerInvite(result.invite,user):null;
     setProjects(prev=>prev.map(p=>{

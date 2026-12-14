@@ -405,6 +405,26 @@ async function resolveKickProposalStatus(projectId,proposalId,status){
   if(error&&!isMissingTableError(error))throw error;
 }
 
+async function claimKickProposalStatus(projectId,proposalId,status){
+  const {data,error}=await supabase
+    .from('project_kick_proposals')
+    .update({status,resolved_at:new Date().toISOString()})
+    .eq('id',proposalId)
+    .eq('project_id',projectId)
+    .eq('status','voting')
+    .select('id')
+    .maybeSingle();
+  if(error){
+    if(!isMissingTableError(error))throw error;
+    const local=(memoryKickProposals.get(projectId)||[]).find(p=>p.id===proposalId&&p.status==='voting');
+    if(!local)return false;
+    local.status=status;
+    local.resolved_at=new Date().toISOString();
+    return true;
+  }
+  return Boolean(data);
+}
+
 async function cleanupKickVotesForDepartedMember(projectId,profileId){
   const active=await listActiveKickProposals(projectId).catch(()=>[]);
   for(const prop of active){
@@ -1333,19 +1353,32 @@ async function evaluateJoinRequestVote(projectId,requestId,requesterId=null){
       loadBlockRelations(request.candidate_id)
     ]);
     if(busy&&busy.id!==projectId){
-      await supabase.from('join_requests').update({status:'not_selected'}).eq('id',request.id);
+      const {error:closeErr}=await supabase.from('join_requests').update({status:'not_selected'}).eq('id',request.id).eq('status','voting');
+      if(closeErr)throw closeErr;
       await postProjectSystemMessage(projectId,`${candidateName} joined another project before the vote completed.`);
       return {outcome:'unavailable',origin,candidate:candidateProfile||null,tally,votes:votesMap};
     }
     if(memberIds.some(mid=>candBlocks.eitherBlocked.has(mid))){
-      await supabase.from('join_requests').update({status:'not_selected'}).eq('id',request.id);
+      const {error:closeErr}=await supabase.from('join_requests').update({status:'not_selected'}).eq('id',request.id).eq('status','voting');
+      if(closeErr)throw closeErr;
       await postProjectSystemMessage(projectId,`Vote for ${candidateName} could not complete because of a user block.`);
       return {outcome:'unavailable',origin,candidate:candidateProfile||null,tally,votes:votesMap};
     }
 
+    // Claim the completed vote before performing side effects. Concurrent final votes can
+    // otherwise both send invitations or try to add the same candidate.
+    const {data:claimed,error:claimErr}=await supabase
+      .from('join_requests')
+      .update({status:'selected'})
+      .eq('id',request.id)
+      .eq('status','voting')
+      .select('id')
+      .maybeSingle();
+    if(claimErr)throw claimErr;
+    if(!claimed)return {outcome:'closed',origin,tally,votes:votesMap};
+
     // Team proposals send an invite once the majority vote passes; only direct applicants join immediately
     if(origin==='proposal'){
-      await supabase.from('join_requests').update({status:'selected'}).eq('id',request.id);
       const invite=await createApprovedProposalInvite({
         projectId,
         candidateId:request.candidate_id,
@@ -1370,7 +1403,6 @@ async function evaluateJoinRequestVote(projectId,requestId,requesterId=null){
       };
     }
 
-    await supabase.from('join_requests').update({status:'selected'}).eq('id',request.id);
     const rejoinedAt=new Date().toISOString();
     let upRes=await supabase
       .from('project_members')
@@ -1405,7 +1437,15 @@ async function evaluateJoinRequestVote(projectId,requestId,requesterId=null){
   }
 
   if(total>0&&voted>=total&&yes<needed){
-    await supabase.from('join_requests').update({status:'not_selected'}).eq('id',request.id);
+    const {data:closed,error:closeErr}=await supabase
+      .from('join_requests')
+      .update({status:'not_selected'})
+      .eq('id',request.id)
+      .eq('status','voting')
+      .select('id')
+      .maybeSingle();
+    if(closeErr)throw closeErr;
+    if(!closed)return {outcome:'closed',origin,tally,votes:votesMap};
     await postProjectSystemMessage(
       projectId,
       `Vote closed for ${candidateName} (${yes}/${total} yes — majority not reached).`
@@ -4338,7 +4378,9 @@ app.post('/api/projects/:id/kick-votes/:proposalId/vote',auth,asyncRoute(async(r
   const targetName=targetProf?.username||'Member';
 
   if(tally.outcome==='passed'){
-    await resolveKickProposalStatus(projectId.data,proposal.id,'passed');
+    if(!await claimKickProposalStatus(projectId.data,proposal.id,'passed')){
+      return res.json({ok:true,outcome:'closed',tally});
+    }
     await markMemberLeft(projectId.data,proposal.target_id,'kicked');
     await Promise.all([
       removeMemberCloseVote(projectId.data,proposal.target_id),
@@ -4364,7 +4406,9 @@ app.post('/api/projects/:id/kick-votes/:proposalId/vote',auth,asyncRoute(async(r
   }
 
   if(tally.outcome==='rejected'){
-    await resolveKickProposalStatus(projectId.data,proposal.id,'rejected');
+    if(!await claimKickProposalStatus(projectId.data,proposal.id,'rejected')){
+      return res.json({ok:true,outcome:'closed',tally});
+    }
     await postProjectSystemMessage(
       projectId.data,
       `Removal vote for ${targetName} closed (${tally.yes}/${tally.total} yes — did not reach ${tally.needed}/${tally.total} 3/5 majority).`
@@ -4378,7 +4422,7 @@ app.post('/api/projects/:id/kick-votes/:proposalId/vote',auth,asyncRoute(async(r
   }
 
   if(tally.outcome==='impossible'){
-    await resolveKickProposalStatus(projectId.data,proposal.id,'cancelled');
+    await claimKickProposalStatus(projectId.data,proposal.id,'cancelled');
     return res.json({ok:true,outcome:'cancelled',tally});
   }
 
