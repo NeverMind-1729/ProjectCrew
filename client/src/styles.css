@@ -441,6 +441,23 @@
 :root[data-theme="dark"] .invite-status-badge.status-accepted{background:#253f30;color:#b7e5c4;border-color:#3b644a}
 :root[data-theme="dark"] .invite-status-badge.status-chat_only{background:#27394a;color:#c3ddf6;border-color:#3c5872}
 :root[data-theme="dark"] .invite-status-badge.status-passed{background:#303632;color:#c1c9c3;border-color:#4a524c}
+:root[data-theme="dark"] .team-role-col,:root[data-theme="dark"] .team-role-pill,:root[data-theme="dark"] .role-subeditor,:root[data-theme="dark"] .looking-for-group,:root[data-theme="dark"] .avatar-preview-row,:root[data-theme="dark"] .visibility-option,:root[data-theme="dark"] .viewer-picker-box,:root[data-theme="dark"] .invite-banner,:root[data-theme="dark"] .active-filters-bar,:root[data-theme="dark"] .role-dropdown{background:#1a241e;color:var(--ink);border-color:var(--line)}
+:root[data-theme="dark"] .team-role-pill.required,:root[data-theme="dark"] .visibility-option.active,:root[data-theme="dark"] .match-mode-toggle button.active{background:#263d2e;color:#e2f2e7;border-color:#45664f}
+:root[data-theme="dark"] .team-role-pill.optional,:root[data-theme="dark"] .filter-pill.optional{background:#283543;color:#d7e4f1;border-color:#42576d}
+:root[data-theme="dark"] .team-role-col-head h4,:root[data-theme="dark"] .team-invites-subhead h4,:root[data-theme="dark"] .invite-banner b{color:#d4e6d9}
+:root[data-theme="dark"] .team-role-col-head span,:root[data-theme="dark"] .role-search-count,:root[data-theme="dark"] .role-search-clear{background:#303c34;color:#d8e5db}
+:root[data-theme="dark"] .role-search-input,:root[data-theme="dark"] .search-text-input,:root[data-theme="dark"] .search-select{background:#151e19;color:var(--ink);border-color:var(--line)}
+:root[data-theme="dark"] .role-dropdown,:root[data-theme="dark"] .role-group-label{background:#1c2921;color:#d9e8de}
+:root[data-theme="dark"] .role-option:hover,:root[data-theme="dark"] .role-option.active{background:#2b4434;color:#eff8f1}
+:root[data-theme="dark"] .role-picker-prohibited .role-group-label,:root[data-theme="dark"] .role-picker-prohibited .role-option:hover,:root[data-theme="dark"] .role-picker-prohibited .role-option.active{background:#442b29;color:#f3d8d4}
+:root[data-theme="dark"] .prohibited-subeditor,:root[data-theme="dark"] .filter-pill.prohibited{background:#382725;color:#f0d3cf;border-color:#61403b}
+:root[data-theme="dark"] .filter-pill.need{background:#263d2e;color:#dcefe2;border-color:#45664f}
+:root[data-theme="dark"] .invite-banner.team-mode-banner{background:#202e3a;border-color:#3d5367}
+:root[data-theme="dark"] .team-mode-banner b{color:#d5e4f2}
+:root[data-theme="dark"] .avatar-preview-row,:root[data-theme="dark"] .visibility-option,:root[data-theme="dark"] .viewer-picker-box{background:#1a241e}
+:root[data-theme="dark"] .avatar-preview-row .avatar{background:#614a38;color:#fff0df}
+:root[data-theme="dark"] .newcomer-tag,:root[data-theme="dark"] .rating-origin,:root[data-theme="dark"] .newcomer-top-pill{background:#263d30!important;color:#c7e7d1!important;border-color:#45664f!important}
+:root[data-theme="dark"] .button:disabled{background:#34483b;color:#91a99a;opacity:1}
 @media (max-width:1020px){.looking-for-grid,.team-breakdown,.teams-grid,.project-layout{grid-template-columns:1fr}.invite-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:740px){.visibility-grid{grid-template-columns:1fr}.profile-hero-head{align-items:flex-start}.team-invite-mini-row{flex-direction:column;align-items:flex-start}}
 
