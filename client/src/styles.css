@@ -409,7 +409,7 @@
 .team-invites-subhead{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .team-invites-subhead h4{margin:0;font-size:12px;text-transform:uppercase;letter-spacing:.7px;color:#415247}
 .team-invite-mini-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;border:1px solid var(--line);border-radius:10px;background:#fafbf8}
-.team-invite-mini-left{display:flex;align-items:center;gap:9px;min-width:0;text-align:left}
+.team-invite-mini-left{display:flex;align-items:center;gap:9px;min-width:0;text-align:left;border:0;padding:0;background:transparent;color:inherit;font:inherit;cursor:pointer}
 .team-invite-mini-copy{display:grid;gap:2px;min-width:0}
 .team-invite-mini-copy b{font-size:13px}
 .team-invite-mini-copy small{font-size:11.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:340px}
