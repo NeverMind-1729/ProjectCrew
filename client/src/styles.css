@@ -432,6 +432,15 @@
 :root[data-theme="dark"] .thread,:root[data-theme="dark"] .join-person,:root[data-theme="dark"] .logout,:root[data-theme="dark"] .textbtn{color:#a9d3b8}
 :root[data-theme="dark"] .viewer-candidate-row.selected{background:#26382d}
 :root[data-theme="dark"] .safe-note,:root[data-theme="dark"] .eyebrow{color:#a9d3b8}
+:root[data-theme="dark"] .stat-tile,:root[data-theme="dark"] .status-chip,:root[data-theme="dark"] .seg-tabs,:root[data-theme="dark"] .invite-idea-box,:root[data-theme="dark"] .invite-target-card{background:#1a241e;color:var(--ink);border-color:var(--line)}
+:root[data-theme="dark"] .seg-tabs button.active{background:#31483a;color:#eff8f1;box-shadow:none}
+:root[data-theme="dark"] .status-chip.active{background:#365c47;color:#f2fbf5;border-color:#567c66}
+:root[data-theme="dark"] .invite-idea-box p,:root[data-theme="dark"] .stat-tile strong{color:var(--ink)}
+:root[data-theme="dark"] .invite-status-badge{background:#28372e;color:#d6e4da;border-color:#405347}
+:root[data-theme="dark"] .invite-status-badge.status-pending{background:#493b24;color:#f6d990;border-color:#705b31}
+:root[data-theme="dark"] .invite-status-badge.status-accepted{background:#253f30;color:#b7e5c4;border-color:#3b644a}
+:root[data-theme="dark"] .invite-status-badge.status-chat_only{background:#27394a;color:#c3ddf6;border-color:#3c5872}
+:root[data-theme="dark"] .invite-status-badge.status-passed{background:#303632;color:#c1c9c3;border-color:#4a524c}
 @media (max-width:1020px){.looking-for-grid,.team-breakdown,.teams-grid,.project-layout{grid-template-columns:1fr}.invite-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:740px){.visibility-grid{grid-template-columns:1fr}.profile-hero-head{align-items:flex-start}.team-invite-mini-row{flex-direction:column;align-items:flex-start}}
 
