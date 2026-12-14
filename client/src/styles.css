@@ -478,6 +478,7 @@
 :root[data-theme="dark"] .match-type-badge.optional{background:#283543;color:#d7e4f1;border-color:#42576d}
 :root[data-theme="dark"] .star-mini,:root[data-theme="dark"] .ratingbox b,:root[data-theme="dark"] .member-row .ratingbox{color:#e5c77c}
 :root[data-theme="dark"] .prohibited-subeditor h4,:root[data-theme="dark"] .card-prohib-count{color:#e9a79e}
+:root[data-theme="dark"] ::selection{background:#1a241e;color:var(--ink)}
 @media (max-width:1020px){.looking-for-grid,.team-breakdown,.teams-grid,.project-layout{grid-template-columns:1fr}.invite-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:740px){.visibility-grid{grid-template-columns:1fr}.profile-hero-head{align-items:flex-start}.team-invite-mini-row{flex-direction:column;align-items:flex-start}}
 
