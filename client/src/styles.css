@@ -458,6 +458,26 @@
 :root[data-theme="dark"] .avatar-preview-row .avatar{background:#614a38;color:#fff0df}
 :root[data-theme="dark"] .newcomer-tag,:root[data-theme="dark"] .rating-origin,:root[data-theme="dark"] .newcomer-top-pill{background:#263d30!important;color:#c7e7d1!important;border-color:#45664f!important}
 :root[data-theme="dark"] .button:disabled{background:#34483b;color:#91a99a;opacity:1}
+:root[data-theme="dark"] .role-rating-item,:root[data-theme="dark"] .team-match-summary,:root[data-theme="dark"] .team-match-why,:root[data-theme="dark"] .mini-member-chip,:root[data-theme="dark"] .vote-card,:root[data-theme="dark"] .former-member-row,:root[data-theme="dark"] .rating-chrono-row,:root[data-theme="dark"] .non-overlap-box,:root[data-theme="dark"] .continue-member-option,:root[data-theme="dark"] .blocked-row,:root[data-theme="dark"] .compose-member-row,:root[data-theme="dark"] .nominate-row,:root[data-theme="dark"] .demo-sim-group,:root[data-theme="dark"] .looking-for-group,:root[data-theme="dark"] .role-rating-item{background:#1a241e;color:var(--ink);border-color:var(--line)}
+:root[data-theme="dark"] .role-row,:root[data-theme="dark"] .team-role-col,:root[data-theme="dark"] .team-role-pill,:root[data-theme="dark"] .invite-target-card,:root[data-theme="dark"] .avatar-preview-row,:root[data-theme="dark"] .viewer-picker-box,:root[data-theme="dark"] .team-match-why,:root[data-theme="dark"] .chat-invite-pitch{background:#202d25;color:var(--ink);border-color:#34483b}
+:root[data-theme="dark"] .role-rating-item.need,:root[data-theme="dark"] .team-role-pill.required,:root[data-theme="dark"] .continue-member-option.selected{background:#263d2e;color:#deefe3;border-color:#45664f}
+:root[data-theme="dark"] .role-rating-item.optional,:root[data-theme="dark"] .team-role-pill.optional{background:#283543;color:#d7e4f1;border-color:#42576d}
+:root[data-theme="dark"] .team-role-pill b,:root[data-theme="dark"] .role-rating-item,:root[data-theme="dark"] .team-match-summary,:root[data-theme="dark"] .former-member-row,:root[data-theme="dark"] .rating-chrono-row{color:var(--ink)}
+:root[data-theme="dark"] .team-role-pill small,:root[data-theme="dark"] .member-row-copy small,:root[data-theme="dark"] .looking-for-head p{color:var(--muted)}
+:root[data-theme="dark"] .prohibited-chip,:root[data-theme="dark"] .tag.prohibited,:root[data-theme="dark"] .filter-pill.prohibited{background:#382725;color:#f0d3cf;border-color:#61403b}
+:root[data-theme="dark"] .tag.optional,:root[data-theme="dark"] .tag-opt-hit{background:#283543!important;color:#d7e4f1!important;border-color:#42576d!important}
+:root[data-theme="dark"] .tag.need,:root[data-theme="dark"] .tag-req-hit,:root[data-theme="dark"] .tag-covered{background:#263d2e!important;color:#dcefe2!important;border-color:#45664f!important}
+:root[data-theme="dark"] .chat-system-pill,:root[data-theme="dark"] .e2ee-pill{background:#263d30;color:#c7e7d1;border-color:#45664f}
+:root[data-theme="dark"] .e2ee-pill.warn,:root[data-theme="dark"] .chat-unlock-banner{background:#3b3222;color:#f1dfb3;border-color:#655431}
+:root[data-theme="dark"] .e2ee-pill.locked,:root[data-theme="dark"] .chat-error-bar,:root[data-theme="dark"] .auth-alert.error,:root[data-theme="dark"] .modal-danger-note{background:#402a28;color:#f0d2cf;border-color:#684440}
+:root[data-theme="dark"] .kick-banner-panel,:root[data-theme="dark"] .kick-card,:root[data-theme="dark"] .kick-reason{background:#382725;color:#f0d3cf;border-color:#61403b}
+:root[data-theme="dark"] .vote-chip{background:#303c34;color:#d5e1d8}
+:root[data-theme="dark"] .vote-chip.yes{background:#263d2e;color:#c8e7d2}
+:root[data-theme="dark"] .vote-chip.no{background:#402a28;color:#f0d2cf}
+:root[data-theme="dark"] .match-type-badge.required{background:#263d2e;color:#dcefe2;border-color:#45664f}
+:root[data-theme="dark"] .match-type-badge.optional{background:#283543;color:#d7e4f1;border-color:#42576d}
+:root[data-theme="dark"] .star-mini,:root[data-theme="dark"] .ratingbox b,:root[data-theme="dark"] .member-row .ratingbox{color:#e5c77c}
+:root[data-theme="dark"] .prohibited-subeditor h4,:root[data-theme="dark"] .card-prohib-count{color:#e9a79e}
 @media (max-width:1020px){.looking-for-grid,.team-breakdown,.teams-grid,.project-layout{grid-template-columns:1fr}.invite-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:740px){.visibility-grid{grid-template-columns:1fr}.profile-hero-head{align-items:flex-start}.team-invite-mini-row{flex-direction:column;align-items:flex-start}}
 
